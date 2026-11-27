@@ -1,0 +1,27 @@
+model_list:
+  - model_name: orchestrator
+    litellm_params:
+      model: gemini/gemini-4-carbon
+      api_key: os.environ/GEMINI_API_KEY
+
+  - model_name: coder-local
+    litellm_params:
+      model: openai/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit
+      api_base: http://127.0.0.1:8080/v1
+      api_key: "none"
+      max_parallel_requests: 1  # Serializes requests to MLX to prevent memory thrashing
+      timeout: 60
+
+  - model_name: coder-cloud-fallback
+    litellm_params:
+      model: gemini/gemini-4-hydrogen
+      api_key: os.environ/GEMINI_API_KEY
+
+router_settings:
+  routing_strategy: simple-shuffle
+  fallbacks:
+    - {"coder-local": ["coder-cloud-fallback"]}
+  num_retries: 1
+
+general_settings:
+  master_key: sk-local-fleet-key
