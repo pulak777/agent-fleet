@@ -1,5 +1,7 @@
 # Autonomous Hybrid Agent Fleet
 
+![Agent Fleet — Hybrid Local + Cloud Coding Agents](assets/social-preview.jpg)
+
 A local-first, hybrid multi-agent coding system built with **Google ADK**, **LiteLLM Proxy**, **MLX**, and isolated **Git worktrees**.
 
 A cloud architect plans non-overlapping implementation and test tasks, two local coding workers execute in parallel inside separate Git worktrees, a deterministic (zero-LLM-token) merge-and-test gate merges and runs `pytest`, and a cloud diagnostician intervenes only when integration fails.
