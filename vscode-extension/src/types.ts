@@ -241,11 +241,17 @@ export interface AgentToolDefinition {
 export interface LmRequestOptions {
   role: ModelRole;
   tier: ModelTier;
+  /** Optional identifier (e.g. worker subtask id) included in debug logs. */
+  label?: string;
   modelId?: string;
   systemPrompt: string;
   userPrompt: string;
   tools?: AgentToolDefinition[];
   maxToolRounds?: number;
+  /** Optional override in ms for stream inactivity timeout per LLM round (default 60_000ms). */
+  streamIdleTimeoutMs?: number;
+  /** Optional override in ms for initial response / first chunk timeout per LLM round (default 90_000ms). */
+  firstChunkTimeoutMs?: number;
   onToolCall?: (toolName: string, input: Record<string, unknown>) => void;
   onTextChunk?: (chunk: string) => void;
   signal?: AbortSignal;

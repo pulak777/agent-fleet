@@ -61,7 +61,11 @@ export async function runGit(
       cwd,
       timeout,
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        PYTHONDONTWRITEBYTECODE: '1',
+      },
     });
     return { returncode: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err: unknown) {
@@ -176,20 +180,73 @@ export async function runShellCommand(
   }
 
   return new Promise((resolve) => {
+    const useProcessGroup = process.platform !== 'win32';
     const child = spawn(command, {
       cwd,
       shell: true,
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      detached: useProcessGroup,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        CI: 'true',
+        GIT_TERMINAL_PROMPT: '0',
+        PYTHONDONTWRITEBYTECODE: '1',
+      },
     });
 
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let settled = false;
+    let hardForceResolveTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const killTree = (sig: NodeJS.Signals) => {
+      if (useProcessGroup && child.pid) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // fall back to direct child kill
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore already-exited child
+      }
+    };
+
+    const finish = (result: {
+      status: 'passed' | 'failed' | 'timeout' | 'error';
+      returncode: number;
+      stdout: string;
+      stderr: string;
+    }) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (hardForceResolveTimer) {
+        clearTimeout(hardForceResolveTimer);
+      }
+      resolve(result);
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+      killTree('SIGTERM');
+      setTimeout(() => killTree('SIGKILL'), 1500).unref();
+      // Guarantee resolution even if a grandchild keeps stdout/stderr pipes open
+      hardForceResolveTimer = setTimeout(() => {
+        finish({
+          status: 'timeout',
+          returncode: -1,
+          stdout: stdout.slice(-3000),
+          stderr: `Command timed out after ${Math.round(timeoutMs / 1000)}s.\n${stderr.slice(-2500)}`.trim(),
+        });
+      }, 2500);
+      hardForceResolveTimer.unref();
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -207,14 +264,12 @@ export async function runShellCommand(
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({ status: 'error', returncode: -1, stdout, stderr: err.message });
+      finish({ status: 'error', returncode: -1, stdout, stderr: err.message });
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
       if (timedOut) {
-        resolve({
+        finish({
           status: 'timeout',
           returncode: -1,
           stdout: stdout.slice(-3000),
@@ -223,7 +278,7 @@ export async function runShellCommand(
         return;
       }
       const rc = code ?? 1;
-      resolve({
+      finish({
         status: rc === 0 ? 'passed' : 'failed',
         returncode: rc,
         stdout: stdout.slice(-3000),

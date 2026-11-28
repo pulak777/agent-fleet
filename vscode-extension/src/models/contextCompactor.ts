@@ -426,10 +426,20 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
       evictOldestTurn();
     }
   } else {
-    // Normal proactive sliding window: keep at most 3 recent atomic turns even before hitting budget
-    const maxKeptTurns = maxInput <= 16_000 ? 2 : 4;
+    // Normal proactive sliding window scaled to context capacity so large-context models
+    // retain recently read files across rounds without busting prefix caches prematurely,
+    // while still bounding raw turn tokens to stay lean.
+    const maxKeptTurns = maxInput <= 16_000 ? 2 : maxInput <= 64_000 ? 5 : 10;
     while (turns.length > maxKeptTurns) {
       evictOldestTurn();
+    }
+    if (maxInput > 64_000 && turns.length > 4) {
+      const softTurnTokenCap = Math.min(targetBudget, 36_000);
+      let rawTurnsTokens = turns.reduce((acc, t) => acc + estimateTurnTokens(t), 0);
+      while (rawTurnsTokens > softTurnTokenCap && turns.length > 4) {
+        evictOldestTurn();
+        rawTurnsTokens = turns.reduce((acc, t) => acc + estimateTurnTokens(t), 0);
+      }
     }
   }
 

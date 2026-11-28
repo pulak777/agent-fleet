@@ -960,13 +960,19 @@ export class FleetOrchestrator {
           maxToolRounds: settings.maxWorkerToolRounds ?? 35,
           modelId: settings.workerModelId || undefined,
           signal: abortController.signal,
-          onToolCall: (workerId, toolName) => {
+          onToolCall: (workerId, toolName, input) => {
             const target = session.runState.workers.find((w) => w.workerId === workerId);
             if (target) {
               target.toolCalls += 1;
               target.lastTool = toolName;
               this.emit();
             }
+            const argPreview =
+              Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 90)})` : '';
+            this.externalLog?.(
+              `${workerId}/low`,
+              `[${session.title}] Called tool \`${toolName}\`${argPreview}`
+            );
           },
         });
 

@@ -153,9 +153,143 @@ function buildChatMessages(params: {
   return messages;
 }
 
+const DEFAULT_FIRST_CHUNK_TIMEOUT_MS = 90_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_ROUND_HARD_TIMEOUT_MS = 180_000;
+
+class LmStreamTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LmStreamTimeoutError';
+  }
+}
+
+function isRetriableStreamTimeout(err: unknown): boolean {
+  return err instanceof LmStreamTimeoutError;
+}
+
+async function withTimeoutFallback<T>(
+  promise: Thenable<T> | Promise<T>,
+  timeoutMs: number,
+  fallback: T
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Consumes `model.sendRequest` + `response.stream` under a per-round cancellation token and
+ * inactivity watchdog so a stalled `vscode.lm` provider stream under parallel worker load
+ * never hangs `Promise.all(workerPromises)` indefinitely.
+ */
+async function executeTimedModelRound(params: {
+  model: vscode.LanguageModelChat;
+  messages: vscode.LanguageModelChatMessage[];
+  requestOptions: vscode.LanguageModelChatRequestOptions;
+  parentToken: vscode.CancellationToken;
+  firstChunkTimeoutMs: number;
+  streamIdleTimeoutMs: number;
+  hardTimeoutMs: number;
+  onTextChunk?: (chunk: string) => void;
+}): Promise<{ roundText: string; toolCalls: vscode.LanguageModelToolCallPart[] }> {
+  const {
+    model,
+    messages,
+    requestOptions,
+    parentToken,
+    firstChunkTimeoutMs,
+    streamIdleTimeoutMs,
+    hardTimeoutMs,
+    onTextChunk,
+  } = params;
+
+  const roundCts = new vscode.CancellationTokenSource();
+  const parentSub = parentToken.onCancellationRequested(() => {
+    roundCts.cancel();
+  });
+
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectWatchdog!: (err: Error) => void;
+
+  const armIdleTimer = (ms: number, phaseLabel: string) => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(() => {
+      roundCts.cancel();
+      rejectWatchdog(
+        new LmStreamTimeoutError(
+          `Language model stream stalled (${phaseLabel} exceeded ${Math.round(ms / 1000)}s without progress).`
+        )
+      );
+    }, ms);
+  };
+
+  const watchdogPromise = new Promise<never>((_, reject) => {
+    rejectWatchdog = reject;
+    armIdleTimer(firstChunkTimeoutMs, 'waiting for initial response');
+    hardTimer = setTimeout(() => {
+      roundCts.cancel();
+      reject(
+        new LmStreamTimeoutError(
+          `Language model round exceeded hard timeout of ${Math.round(hardTimeoutMs / 1000)}s.`
+        )
+      );
+    }, hardTimeoutMs);
+  });
+
+  const streamTask = (async () => {
+    const response = await model.sendRequest(messages, requestOptions, roundCts.token);
+    armIdleTimer(firstChunkTimeoutMs, 'waiting for first stream part');
+
+    let roundText = '';
+    const toolCalls: vscode.LanguageModelToolCallPart[] = [];
+    for await (const part of response.stream) {
+      armIdleTimer(streamIdleTimeoutMs, 'stream idle between chunks');
+      if (part instanceof vscode.LanguageModelTextPart) {
+        roundText += part.value;
+        onTextChunk?.(part.value);
+      } else if (part instanceof vscode.LanguageModelToolCallPart) {
+        toolCalls.push(part);
+      }
+    }
+    return { roundText, toolCalls };
+  })();
+
+  try {
+    return await Promise.race([streamTask, watchdogPromise]);
+  } finally {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+    }
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+    }
+    parentSub.dispose();
+    roundCts.dispose();
+    // Prevent late unhandled rejections if a stalled provider eventually rejects after watchdog fired
+    streamTask.catch(() => undefined);
+  }
+}
+
 /**
  * Executes chat completions and native tool-calling loops strictly through `vscode.lm`,
- * with proactive signature-preserving Working Memory compaction and reactive 400 recovery.
+ * with proactive signature-preserving Working Memory compaction, per-round stream watchdogs,
+ * and reactive 400 / stall recovery.
  */
 export class VsCodeLmClient implements LmClient {
   constructor(
@@ -168,9 +302,16 @@ export class VsCodeLmClient implements LmClient {
     const configuredId = options.modelId || this.getConfiguredModelId(options.role);
     const model = await this.catalog.resolveChatModel(options.role, configuredId);
     const maxInputTokens = model.maxInputTokens > 0 ? model.maxInputTokens : 32_000;
+    const logSource = options.label ? `LM:${options.role}:${options.label}` : `LM:${options.role}`;
+    const firstChunkTimeoutMs = options.firstChunkTimeoutMs ?? DEFAULT_FIRST_CHUNK_TIMEOUT_MS;
+    const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    const hardTimeoutMs = Math.max(
+      DEFAULT_ROUND_HARD_TIMEOUT_MS,
+      firstChunkTimeoutMs + streamIdleTimeoutMs
+    );
 
     this.onDebugLog?.(
-      `LM:${options.role}`,
+      logSource,
       `Resolved model "${model.name}" (id=${model.id}, family=${model.family}, maxInput=${maxInputTokens})`
     );
 
@@ -228,7 +369,7 @@ export class VsCodeLmClient implements LmClient {
         if (isFinalRound && lmTools) {
           hitToolRoundLimit = true;
           this.onDebugLog?.(
-            `LM:${options.role}`,
+            logSource,
             `Reached max tool rounds (${maxToolRounds}); folding tool history into working memory for final response.`
           );
           if (options.role === 'planner') {
@@ -277,7 +418,7 @@ export class VsCodeLmClient implements LmClient {
 
           if (compacted.didCompact) {
             this.onDebugLog?.(
-              `LM:${options.role}`,
+              logSource,
               `Compacted context (level ${level}): evicted ${compacted.evictedTurns} turn(s), kept ${turns.length} turn(s) + ${ledger.length} ledger item(s), est ~${compacted.estimatedTokens}/${compacted.targetBudget} tokens (maxInput=${maxInputTokens}).`
             );
           }
@@ -290,57 +431,73 @@ export class VsCodeLmClient implements LmClient {
             finalInstruction,
           });
 
-          // Estimate input tokens taking max(provider countTokens, conservative heuristic)
+          // Skip redundant multi-message IPC countTokens loops when safely well below 45% of maxInputTokens
           let providerTokens = 0;
-          for (const msg of messages) {
-            try {
-              providerTokens += await model.countTokens(msg, source.token);
-            } catch {
-              // ignore provider token count errors
+          if (compacted.estimatedTokens > maxInputTokens * 0.45) {
+            for (const msg of messages) {
+              providerTokens += await withTimeoutFallback(
+                model.countTokens(msg, source.token),
+                4_000,
+                0
+              );
             }
           }
           const roundTokens = Math.max(providerTokens, compacted.estimatedTokens);
 
           try {
-            const response = await model.sendRequest(messages, requestOptions, source.token);
-
-            roundText = '';
-            toolCalls = [];
-            for await (const part of response.stream) {
-              if (part instanceof vscode.LanguageModelTextPart) {
-                roundText += part.value;
-                options.onTextChunk?.(part.value);
-              } else if (part instanceof vscode.LanguageModelToolCallPart) {
-                toolCalls.push(part);
-              }
-            }
-
+            const timedResult = await executeTimedModelRound({
+              model,
+              messages,
+              requestOptions,
+              parentToken: source.token,
+              firstChunkTimeoutMs,
+              streamIdleTimeoutMs,
+              hardTimeoutMs,
+              onTextChunk: options.onTextChunk,
+            });
+            roundText = timedResult.roundText;
+            toolCalls = timedResult.toolCalls;
             totalInputTokens += roundTokens;
             break;
           } catch (err) {
-            if (source.token.isCancellationRequested || attempt === 2 || !isRecoverableContextError(err)) {
+            const isTimeout = isRetriableStreamTimeout(err);
+            const isContextErr = isRecoverableContextError(err);
+            if (
+              source.token.isCancellationRequested ||
+              attempt === 2 ||
+              (!isContextErr && !isTimeout)
+            ) {
               throw err;
             }
             const errMsg = err instanceof Error ? err.message : String(err);
-            this.onDebugLog?.(
-              `LM:${options.role}`,
-              `Recoverable context/400 error on round ${round + 1} (${errMsg}; est ~${roundTokens} tokens, ${turns.length} active turn(s)). Retrying with compaction level ${Math.min(2, level + 1)}...`
-            );
-            baseAggressiveness = Math.min(2, level + 1) as 0 | 1 | 2;
+            if (isTimeout) {
+              const nextLevel =
+                compacted.estimatedTokens > 16_000
+                  ? (Math.min(2, level + 1) as 0 | 1 | 2)
+                  : level;
+              this.onDebugLog?.(
+                logSource,
+                `Model stream timed out on round ${round + 1} (attempt ${attempt + 1}/3: ${errMsg}). Retrying...`
+              );
+              baseAggressiveness = nextLevel;
+              await new Promise((r) => setTimeout(r, 1_200));
+            } else {
+              this.onDebugLog?.(
+                logSource,
+                `Recoverable context/400 error on round ${round + 1} (${errMsg}; est ~${roundTokens} tokens, ${turns.length} active turn(s)). Retrying with compaction level ${Math.min(2, level + 1)}...`
+              );
+              baseAggressiveness = Math.min(2, level + 1) as 0 | 1 | 2;
+            }
           }
         }
 
         if (roundText) {
-          try {
-            totalOutputTokens += await model.countTokens(roundText, source.token);
-          } catch {
-            totalOutputTokens += estimateTextTokens(roundText);
-          }
+          totalOutputTokens += estimateTextTokens(roundText);
           finalText = roundText;
         }
 
         this.onDebugLog?.(
-          `LM:${options.role}`,
+          logSource,
           `Round ${round + 1}: ${roundText.length} chars, ${toolCalls.length} tool call(s)`
         );
 

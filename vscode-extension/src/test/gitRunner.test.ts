@@ -2,7 +2,13 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectBaseBranch, detectProjectTestProfile, detectTestCommand, runGit } from '../git/gitRunner';
+import {
+  detectBaseBranch,
+  detectProjectTestProfile,
+  detectTestCommand,
+  runGit,
+  runShellCommand,
+} from '../git/gitRunner';
 
 describe('detectBaseBranch & detectProjectTestProfile', () => {
   const tempDirs: string[] = [];
@@ -82,5 +88,23 @@ describe('detectBaseBranch & detectProjectTestProfile', () => {
     const rustDir = await makeTempDir('fleet-rust-');
     await fs.writeFile(path.join(rustDir, 'Cargo.toml'), '[package]\nname = "demo"\n', 'utf8');
     expect(await detectTestCommand(rustDir)).toBe('cargo test');
+  });
+
+  it('sets CI=true and terminates hung grandchild processes promptly on timeout instead of hanging', async () => {
+    const dir = await makeTempDir('fleet-shell-');
+    const ciCheck = await runShellCommand('node -e "process.stdout.write(String(process.env.CI))"', dir, 5_000);
+    expect(ciCheck.status).toBe('passed');
+    expect(ciCheck.stdout).toBe('true');
+
+    // Spawn a shell that forks a grandchild holding stdout open for 30s; timeout=250ms must kill the tree quickly
+    const start = Date.now();
+    const res = await runShellCommand(
+      'node -e "setInterval(() => {}, 1000)" & wait',
+      dir,
+      250
+    );
+    const elapsed = Date.now() - start;
+    expect(res.status).toBe('timeout');
+    expect(elapsed).toBeLessThan(4_000);
   });
 });

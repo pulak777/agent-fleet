@@ -90,6 +90,7 @@ export async function runWorkerAgent(options: WorkerAgentRunOptions): Promise<Wo
     const response = await options.lmClient.sendRequest({
       role: 'worker',
       tier: 'low',
+      label: subtask.id,
       modelId: options.modelId,
       systemPrompt: buildWorkerSystemPrompt(subtask, branch),
       userPrompt: buildWorkerUserPrompt({
