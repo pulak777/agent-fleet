@@ -9,6 +9,7 @@ export function readFleetSettings(): FleetSettings {
     workerModelId: cfg.get<string>('models.worker', ''),
     maxWorkers: cfg.get<number>('maxWorkers', 4),
     maxIterations: cfg.get<number>('maxIterations', 3),
+    maxWorkerToolRounds: cfg.get<number>('maxWorkerToolRounds', 35),
     reviewOnPass: cfg.get<boolean>('evaluator.reviewOnPass', true),
     testCommand: cfg.get<string>('testCommand', ''),
     testTimeoutSeconds: cfg.get<number>('testTimeoutSeconds', 60),

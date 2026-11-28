@@ -1,8 +1,8 @@
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   detectQuickCompileChecks,
-  IGNORED_COMMIT_PATHSPECS,
   runGit,
   runShellCommand,
 } from '../git/gitRunner';
@@ -15,9 +15,23 @@ import {
   resolveSafePath,
 } from './pathGuard';
 
-const SKIPPED_DIRS = new Set(['.git', '__pycache__', '.pytest_cache', 'node_modules', 'target', 'build', 'dist']);
+const SKIPPED_DIRS = new Set([
+  '.git',
+  '__pycache__',
+  '.pytest_cache',
+  'node_modules',
+  '.venv',
+  'venv',
+  'target',
+  'build',
+  'dist',
+]);
 
-async function listWorktreeFiles(rootDir: string, baseDir: string, maxFiles = 250): Promise<string[]> {
+export async function listWorktreeFiles(
+  rootDir: string,
+  baseDir: string,
+  maxFiles = 250
+): Promise<string[]> {
   const files: string[] = [];
   async function walk(dir: string): Promise<void> {
     if (files.length >= maxFiles) {
@@ -76,20 +90,58 @@ function parsePorcelainPaths(stdout: string): string[] {
   return Array.from(new Set(paths));
 }
 
-function isIgnoredArtifactPath(relPath: string): boolean {
+export function isIgnoredArtifactPath(relPath: string): boolean {
   const norm = normalizePosixPath(relPath);
+  if (!norm) {
+    return false;
+  }
+  const segments = norm.split('/');
   return (
-    norm === '.DS_Store' ||
-    norm.endsWith('/.DS_Store') ||
-    norm.includes('__pycache__/') ||
-    norm.startsWith('__pycache__/') ||
+    segments.includes('.DS_Store') ||
+    segments.includes('__pycache__') ||
+    segments.includes('.pytest_cache') ||
+    segments.includes('node_modules') ||
+    segments.includes('.venv') ||
+    segments.includes('venv') ||
     norm.endsWith('.pyc') ||
-    norm.endsWith('.pyo') ||
-    norm.includes('.pytest_cache/') ||
-    norm.startsWith('.pytest_cache/') ||
-    norm.includes('node_modules/') ||
-    norm.startsWith('node_modules/')
+    norm.endsWith('.pyo')
   );
+}
+
+function isMissingToolchainFailure(returncode: number, combinedOutput: string): boolean {
+  if (returncode === 127) {
+    return true;
+  }
+  return (
+    /\bcommand not found\b/i.test(combinedOutput) ||
+    /is not recognized as an internal or external command/i.test(combinedOutput) ||
+    /cannot find type definition file/i.test(combinedOutput) ||
+    /cannot find module ['"](typescript|vitest|vscode)['"]/i.test(combinedOutput)
+  );
+}
+
+function compilerOutputReferencesOnlyUnownedFiles(
+  combinedOutput: string,
+  ownedChanged: string[]
+): boolean {
+  if (!combinedOutput || ownedChanged.length === 0) {
+    return false;
+  }
+  // Check whether the compiler output contains explicit file diagnostic locations at all
+  const hasFileDiagnostics =
+    /[\w./\\-]+\.(?:ts|tsx|mts|cts|js|mjs|cjs|jsx|py|java|kt|rs|go)\b/i.test(combinedOutput);
+  if (!hasFileDiagnostics) {
+    return false;
+  }
+  const lowerOut = combinedOutput.replace(/\\/g, '/').toLowerCase();
+  for (const rel of ownedChanged) {
+    const norm = normalizePosixPath(rel).toLowerCase();
+    const base = path.posix.basename(norm);
+    if ((norm && lowerOut.includes(norm)) || (base && lowerOut.includes(base))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -97,7 +149,11 @@ function isIgnoredArtifactPath(relPath: string): boolean {
  * Git worktree and strictly enforced against this worker's declared `ownedPaths`.
  */
 export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinition[] {
-  const root = path.resolve(options.worktreeDir);
+  const resolvedWorktree = path.resolve(options.worktreeDir);
+  const root = fsSync.existsSync(resolvedWorktree)
+    ? fsSync.realpathSync.native(resolvedWorktree)
+    : resolvedWorktree;
+  let compileBlockedCount = 0;
 
   return [
     {
@@ -232,9 +288,88 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
             startLine > 1 || endLine < totalLines
               ? allLines.slice(startLine - 1, endLine).join('\n')
               : raw;
-          const content =
-            sliced.length > 10_000 ? `${sliced.slice(0, 10_000)}\n... [truncated]` : sliced;
-          return { status: 'success', totalLines, startLine, endLine, content };
+          const maxReadChars = 14_000;
+          if (sliced.length > maxReadChars) {
+            const head = sliced.slice(0, maxReadChars);
+            const shownLines = head.split(/\r?\n/).length;
+            const nextStartLine = Math.min(totalLines, startLine + Math.max(1, shownLines - 1));
+            return {
+              status: 'success',
+              totalLines,
+              startLine,
+              endLine: nextStartLine - 1,
+              truncated: true,
+              nextStartLine,
+              content: `${head}\n... [truncated at line ${nextStartLine - 1} of ${totalLines}; call read_file with start_line=${nextStartLine} for remaining lines]`,
+            };
+          }
+          return { status: 'success', totalLines, startLine, endLine, content: sliced };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    },
+    {
+      name: 'search_text',
+      description:
+        'Search for a case-insensitive text substring across files in this worker’s Git worktree to locate symbols, imports, or test helpers in one call.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Case-insensitive text substring to search for.' },
+          rel_dir: {
+            type: 'string',
+            description: 'Optional relative directory to restrict search (defaults to ".").',
+          },
+        },
+        required: ['query'],
+      },
+      execute: async (input) => {
+        try {
+          const query = String(input.query ?? '').trim();
+          if (!query) {
+            return { status: 'error', message: 'Query must be non-empty.' };
+          }
+          const relDir =
+            typeof input.rel_dir === 'string' && input.rel_dir.trim() ? input.rel_dir : '.';
+          const base = resolveSafePath(root, relDir);
+          const stat = await fs.stat(base);
+          const candidateFiles = stat.isDirectory()
+            ? await listWorktreeFiles(root, base, 300)
+            : [path.relative(root, base).replace(/\\/g, '/')];
+
+          const lowerQuery = query.toLowerCase();
+          const matches: Array<{ file: string; line: number; preview: string }> = [];
+          for (const relFile of candidateFiles) {
+            if (matches.length >= 40) {
+              break;
+            }
+            const full = path.join(root, relFile);
+            let text: string;
+            try {
+              const fstat = await fs.stat(full);
+              if (fstat.size > 200_000) {
+                continue;
+              }
+              text = await fs.readFile(full, 'utf8');
+            } catch {
+              continue;
+            }
+            const lines = text.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].toLowerCase().includes(lowerQuery)) {
+                matches.push({
+                  file: relFile,
+                  line: i + 1,
+                  preview: lines[i].trim().slice(0, 160),
+                });
+                if (matches.length >= 40) {
+                  break;
+                }
+              }
+            }
+          }
+          return { status: 'success', matches };
         } catch (err) {
           return { status: 'error', message: err instanceof Error ? err.message : String(err) };
         }
@@ -316,7 +451,10 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
             return { status: 'no_changes', branch: options.branchName };
           }
 
-          // Deterministic 0-LLM-token pre-commit compile/syntax check
+          // Deterministic 0-LLM-token pre-commit compile/syntax check.
+          // Guarded so missing local toolchains, unowned sibling-worker files, or cross-worker
+          // contracts still in flight never trap a parallel worker until maxToolRounds.
+          let compileWarning: string | undefined;
           if (!skipCompileCheck) {
             const checks = await detectQuickCompileChecks(root, ownedChanged);
             for (const check of checks) {
@@ -324,26 +462,38 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
               const res = await runShellCommand(check.command, check.cwd, checkTimeout);
               if (res.status !== 'passed') {
                 const combined = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+                const missingTools = isMissingToolchainFailure(res.returncode, combined);
+                const onlyUnownedErrors = compilerOutputReferencesOnlyUnownedFiles(
+                  combined,
+                  ownedChanged
+                );
+
+                if (missingTools || onlyUnownedErrors || compileBlockedCount >= 1) {
+                  compileWarning =
+                    `Pre-commit ${check.ecosystem} check (\`${check.command}\`) reported issues ` +
+                    `(staged anyway for post-worker Merge Gate verification): ${combined.slice(-600)}`;
+                  break;
+                }
+
+                compileBlockedCount += 1;
                 return {
                   status: 'compile_error',
                   branch: options.branchName,
                   command: check.command,
                   ecosystem: check.ecosystem,
                   output: combined.slice(-2500),
-                  message: `Pre-commit ${check.ecosystem} check (\`${check.command}\`) failed. Fix the syntax/compile errors in your owned files and call commit_worktree again.`,
+                  message:
+                    `Pre-commit ${check.ecosystem} check (\`${check.command}\`) failed. ` +
+                    `Fix any syntax/compile errors in your owned files and call commit_worktree again ` +
+                    `(if the error is caused by a symbol being implemented concurrently by another worker, calling commit_worktree once more will stage your owned files for the Merge Gate).`,
                 };
               }
             }
           }
 
-          // Stage ONLY this worker's owned changed paths so parallel workers never stage each other's files
-          const addRes = await runGit(root, [
-            'add',
-            '-A',
-            '--',
-            ...ownedChanged,
-            ...IGNORED_COMMIT_PATHSPECS,
-          ]);
+          // Stage ONLY this worker's owned changed paths (already filtered against ignored artifacts)
+          // so parallel workers never stage each other's files.
+          const addRes = await runGit(root, ['add', '-A', '--', ...ownedChanged]);
           if (addRes.returncode !== 0) {
             return {
               status: 'error',
@@ -372,6 +522,7 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
             status: commitRes.returncode === 0 ? 'committed' : 'error',
             branch: options.branchName,
             committedFiles: ownedChanged,
+            ...(compileWarning ? { compileWarning } : {}),
             output: (commitRes.stdout + commitRes.stderr).trim(),
           };
         });

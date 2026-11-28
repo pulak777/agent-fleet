@@ -14,6 +14,10 @@ export const IGNORED_COMMIT_PATHSPECS = [
   ':(exclude)**/.pytest_cache',
   ':(exclude)node_modules',
   ':(exclude)**/node_modules',
+  ':(exclude).venv',
+  ':(exclude)**/.venv',
+  ':(exclude)venv',
+  ':(exclude)**/venv',
   ':(exclude).DS_Store',
 ];
 

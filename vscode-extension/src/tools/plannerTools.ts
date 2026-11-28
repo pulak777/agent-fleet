@@ -1,3 +1,4 @@
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { extractCodeSignatures } from '../models/contextCompactor';
@@ -132,7 +133,10 @@ export async function buildWorkspaceRepoMap(
  * Read-only workspace inspection tools for the High-Capability Planner agent.
  */
 export function makePlannerTools(workspaceRoot: string): AgentToolDefinition[] {
-  const root = path.resolve(workspaceRoot);
+  const resolvedWorkspace = path.resolve(workspaceRoot);
+  const root = fsSync.existsSync(resolvedWorkspace)
+    ? fsSync.realpathSync.native(resolvedWorkspace)
+    : resolvedWorkspace;
 
   return [
     {

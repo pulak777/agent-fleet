@@ -190,4 +190,27 @@ public class JobSchedulerService {
     expect(compileSummary.summaryLine).toContain('COMPILE_ERROR');
     expect(compileSummary.summaryLine).toContain('TS2304');
   });
+
+  it('includes omitted line ranges in truncated read_file results and uses non-contradictory final-round working memory notes', () => {
+    const bigFile = Array.from({ length: 120 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n');
+    const shaped = shapeToolResultForContext(
+      'read_file',
+      { status: 'success', startLine: 1, endLine: 120, totalLines: 120, content: bigFile },
+      900
+    );
+    expect(shaped).toContain('approx lines');
+    expect(shaped).toContain('start_line=');
+
+    const finalCompacted = compactConversationState({
+      basePromptText: 'Worker prompt',
+      ledger: [{ round: 1, summary: 'write_file("sessionStore.test.ts") -> SAVED (40 lines)', priority: 'high' }],
+      turns: [],
+      maxInputTokens: 16_000,
+      toolSchemaTokens: 0,
+      aggressiveness: 2,
+      isFinalRound: true,
+    });
+    expect(finalCompacted.workingMemoryBlock).toContain('auto-committed automatically');
+    expect(finalCompacted.workingMemoryBlock).not.toContain('call commit_worktree before finishing');
+  });
 });

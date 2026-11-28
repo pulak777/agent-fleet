@@ -406,4 +406,185 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     expect(state.phase).toBe('awaiting_review');
     await orchestrator.discardActiveStaging();
   });
+
+  it('symlinks untracked subproject node_modules into worktrees without staging them, and recovers cleanly when a worker hits hitToolRoundLimit', async () => {
+    // Create a subproject with `.gitignore` having `node_modules/` (trailing slash) and an untracked `node_modules` tool
+    const subDir = path.join(repoDir, 'packages', 'session-pkg');
+    await fs.mkdir(path.join(subDir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, '.gitignore'), 'node_modules/\n**/node_modules/\n', 'utf8');
+    await fs.writeFile(
+      path.join(subDir, 'package.json'),
+      JSON.stringify({ name: 'session-pkg', type: 'module' }, null, 2),
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(subDir, 'src', 'sessionStore.mjs'),
+      'export function getSessionName() { return "alpha"; }\n',
+      'utf8'
+    );
+    await runGit(repoDir, ['add', '.'], { check: true });
+    await runGit(repoDir, ['commit', '-m', 'feat: add session-pkg'], { check: true });
+
+    // Create untracked `node_modules/fake-test-helper/index.mjs` ONLY in main repo (not committed!)
+    const untrackedHelperDir = path.join(subDir, 'node_modules', 'fake-test-helper');
+    await fs.mkdir(untrackedHelperDir, { recursive: true });
+    await fs.writeFile(
+      path.join(untrackedHelperDir, 'package.json'),
+      JSON.stringify({ name: 'fake-test-helper', type: 'module', main: 'index.mjs' }),
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(untrackedHelperDir, 'index.mjs'),
+      'export function assertEqual(a, b) { if (a !== b) throw new Error(`${a} !== ${b}`); }\n',
+      'utf8'
+    );
+
+    let workerAttempts = 0;
+    let sawOwnedSnapshot = false;
+    let searchMatchesFound = 0;
+
+    const mockLmClient: LmClient = {
+      async sendRequest(options: LmRequestOptions): Promise<LmResponse> {
+        if (options.role === 'planner') {
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 100,
+            outputTokens: 80,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              summary: 'Add session-store unit tests',
+              testCommand: 'node packages/session-pkg/src/sessionStore.test.mjs',
+              acceptanceCriteria: ['sessionStore.test.mjs verifies getSessionName()'],
+              subtasks: [
+                {
+                  id: 'session-store-tests',
+                  role: 'Session Store Tests',
+                  ownedPaths: ['packages/session-pkg/src/sessionStore.test.mjs'],
+                  testCommand: 'node packages/session-pkg/src/sessionStore.test.mjs',
+                  instructions: 'Write unit tests for getSessionName() using fake-test-helper.',
+                },
+              ],
+            }),
+          };
+        }
+
+        if (options.role === 'worker') {
+          workerAttempts += 1;
+          if (options.userPrompt.includes('Existing files matching your ownedPaths')) {
+            sawOwnedSnapshot = true;
+          }
+
+          const searchTool = options.tools!.find((t) => t.name === 'search_text')!;
+          const writeTool = options.tools!.find((t) => t.name === 'write_file')!;
+          const runTestsTool = options.tools!.find((t) => t.name === 'run_tests')!;
+
+          const searchRes = await searchTool.execute({ query: 'getSessionName' });
+          searchMatchesFound = Array.isArray(searchRes.matches) ? searchRes.matches.length : 0;
+          options.onToolCall?.('search_text', { query: 'getSessionName' });
+
+          if (workerAttempts === 1) {
+            // Simulate worker hitting maxToolRounds with 0 file edits ("No final changes are being made...")
+            return {
+              modelId: 'low-flash',
+              modelName: 'Low Flash',
+              inputTokens: 300,
+              outputTokens: 60,
+              toolCallsExecuted: 10,
+              hitToolRoundLimit: true,
+              text: 'No final changes are being made. The session-store test work has reached its tool call limit.',
+            };
+          }
+
+          // Attempt 2: writes test importing untracked `fake-test-helper` from symlinked `node_modules`,
+          // runs test in worktree, and hits tool round limit BEFORE calling commit_worktree so auto-commit rescues it!
+          const testSrc = [
+            "import { assertEqual } from 'fake-test-helper';",
+            "import { getSessionName } from './sessionStore.mjs';",
+            'assertEqual(getSessionName(), "alpha");',
+            "console.log('session-store tests passed');",
+          ].join('\n');
+          await writeTool.execute({
+            rel_path: 'packages/session-pkg/src/sessionStore.test.mjs',
+            content: testSrc,
+          });
+          options.onToolCall?.('write_file', {
+            rel_path: 'packages/session-pkg/src/sessionStore.test.mjs',
+          });
+
+          const testRes = await runTestsTool.execute({
+            command: 'node packages/session-pkg/src/sessionStore.test.mjs',
+          });
+          expect(testRes.status).toBe('passed');
+          options.onToolCall?.('run_tests', {});
+
+          return {
+            modelId: 'low-flash',
+            modelName: 'Low Flash',
+            inputTokens: 350,
+            outputTokens: 70,
+            toolCallsExecuted: 10,
+            hitToolRoundLimit: true,
+            text: 'No final changes are being made. The session-store test work has reached its tool call limit.',
+          };
+        }
+
+        // Evaluator only called on Round 2 (Round 1 deterministically rejected failed tool-limit worker for 0 LLM tokens!)
+        return {
+          modelId: 'high-opus',
+          modelName: 'High Opus',
+          inputTokens: 100,
+          outputTokens: 50,
+          toolCallsExecuted: 0,
+          text: JSON.stringify({
+            approved: true,
+            score: 0.96,
+            summary: 'Session store tests verified.',
+            issues: [],
+            feedback: '',
+            needsReplan: false,
+          }),
+        };
+      },
+    };
+
+    const wtManager = new WorktreeManager(storageDir);
+    const orchestrator = new FleetOrchestrator(mockLmClient, wtManager);
+    const state = await orchestrator.run({
+      prompt: 'Add unit tests for sessionStore',
+      workspaceRoot: repoDir,
+      settings: {
+        plannerModelId: '',
+        evaluatorModelId: '',
+        workerModelId: '',
+        maxWorkers: 4,
+        maxIterations: 3,
+        maxWorkerToolRounds: 10,
+        reviewOnPass: true,
+        testCommand: '',
+        testTimeoutSeconds: 30,
+        autoMerge: false,
+      },
+    });
+
+    expect(workerAttempts).toBe(2);
+    expect(sawOwnedSnapshot).toBe(true);
+    expect(searchMatchesFound).toBeGreaterThanOrEqual(1);
+    expect(state.phase).toBe('awaiting_review');
+    // Symlinked `node_modules` was NEVER staged; ONLY the owned test file was committed!
+    expect(state.changedFiles.map((f) => f.path)).toEqual([
+      'packages/session-pkg/src/sessionStore.test.mjs',
+    ]);
+    // Misleading "No final changes are being made..." text was sanitized after auto-commit rescued the file
+    expect(state.workers[0].summary).not.toContain('No final changes are being made');
+    expect(state.workers[0].summary).toContain('Auto-committed');
+
+    // Clean up staging worktree and verify main repo's real `node_modules` directory is completely intact!
+    await orchestrator.discardActiveStaging();
+    const helperStillExists = await fs
+      .stat(path.join(untrackedHelperDir, 'index.mjs'))
+      .then(() => true)
+      .catch(() => false);
+    expect(helperStillExists).toBe(true);
+  });
 });

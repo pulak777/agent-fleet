@@ -150,6 +150,7 @@ Reference Agent Fleet directly inside VS Code Chat:
 | `agentFleet.models.worker` | `""` (Auto) | `vscode.lm` model ID for Parallel Workers. |
 | `agentFleet.maxWorkers` | `4` | Upper bound (`1..8`) on parallel workers the Planner may allocate for a task. |
 | `agentFleet.maxIterations` | `3` | Maximum automated refinement rounds per execution run (`1..10`). |
+| `agentFleet.maxWorkerToolRounds` | `35` | Maximum tool-calling rounds allowed per Worker agent execution (`10..100`). |
 | `agentFleet.evaluator.reviewOnPass` | `true` | Run High-Capability Evaluator diff review even when tests pass. |
 | `agentFleet.testCommand` | `""` (Auto) | Override project verification command; leave blank for project-based detection. |
 | `agentFleet.testTimeoutSeconds` | `60` | Timeout in seconds for worker and Merge Gate test commands. |

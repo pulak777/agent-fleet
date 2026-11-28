@@ -226,6 +226,13 @@
           "maximum": 10,
           "description": "Maximum refinement loop iterations before halting."
         },
+        "agentFleet.maxWorkerToolRounds": {
+          "type": "number",
+          "default": 35,
+          "minimum": 10,
+          "maximum": 100,
+          "description": "Maximum tool-calling rounds allowed per Worker agent execution before wrapping up."
+        },
         "agentFleet.evaluator.reviewOnPass": {
           "type": "boolean",
           "default": true,

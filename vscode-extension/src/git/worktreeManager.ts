@@ -65,6 +65,22 @@ export function toPersistedWorktreeInfo(ctx: RunWorktreeContext): PersistedWorkt
   };
 }
 
+const LINKABLE_DEP_DIRS = ['node_modules', '.venv', 'venv'] as const;
+const MONOREPO_CONTAINERS = new Set(['packages', 'apps', 'services', 'crates']);
+const SKIP_SCAN_DIRS = new Set([
+  '.git',
+  '.github',
+  '.vscode',
+  '.idea',
+  'node_modules',
+  '.venv',
+  'venv',
+  'dist',
+  'build',
+  'out',
+  'target',
+]);
+
 /**
  * Manages ephemeral per-worker and per-session staging Git worktrees outside the user's repository
  * so VS Code's Explorer, Source Control, and active working tree stay untouched across sessions.
@@ -78,6 +94,100 @@ export class WorktreeManager {
 
   private getRepoHash(repoDir: string): string {
     return crypto.createHash('sha256').update(path.resolve(repoDir)).digest('hex').slice(0, 12);
+  }
+
+  /**
+   * Symlinks untracked local dependency/environment directories (`node_modules`, `.venv`, `venv`)
+   * from the main repository into the isolated Git worktree (root, immediate subprojects, and
+   * monorepo containers) so worker `run_tests` and `commit_worktree` compile checks have full
+   * access to installed toolchains (`vitest`, `tsc`, `pytest`, etc.) without reinstalling.
+   */
+  private async linkRepoDependencies(repoDir: string, worktreePath: string): Promise<void> {
+    const resolvedRepo = path.resolve(repoDir);
+    const resolvedWt = path.resolve(worktreePath);
+    const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+    const tryLinkInRelDir = async (relSubdir: string): Promise<void> => {
+      const repoSub = relSubdir ? path.join(resolvedRepo, relSubdir) : resolvedRepo;
+      const wtSub = relSubdir ? path.join(resolvedWt, relSubdir) : resolvedWt;
+
+      const wtSubStat = await fs.stat(wtSub).catch(() => null);
+      if (!wtSubStat || !wtSubStat.isDirectory()) {
+        return;
+      }
+
+      for (const depName of LINKABLE_DEP_DIRS) {
+        const srcDep = path.join(repoSub, depName);
+        const dstDep = path.join(wtSub, depName);
+        const srcStat = await fs.stat(srcDep).catch(() => null);
+        if (!srcStat || !srcStat.isDirectory()) {
+          continue;
+        }
+        const dstExisting = await fs.lstat(dstDep).catch(() => null);
+        if (dstExisting) {
+          continue;
+        }
+        await fs.symlink(srcDep, dstDep, symlinkType).catch(() => undefined);
+      }
+    };
+
+    await tryLinkInRelDir('');
+
+    const topEntries = await fs.readdir(resolvedRepo, { withFileTypes: true }).catch(() => []);
+    for (const entry of topEntries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) {
+        continue;
+      }
+      await tryLinkInRelDir(entry.name);
+
+      if (MONOREPO_CONTAINERS.has(entry.name)) {
+        const containerFull = path.join(resolvedRepo, entry.name);
+        const nestedEntries = await fs
+          .readdir(containerFull, { withFileTypes: true })
+          .catch(() => []);
+        for (const nested of nestedEntries) {
+          if (!nested.isDirectory() || nested.name.startsWith('.')) {
+            continue;
+          }
+          await tryLinkInRelDir(path.join(entry.name, nested.name));
+        }
+      }
+    }
+  }
+
+  /**
+   * Unlinks any dependency directory symlinks inside a worktree prior to removal so symlink targets
+   * in the main repository are never touched on any platform.
+   */
+  private async unlinkWorktreeDependencySymlinks(worktreePath: string): Promise<void> {
+    const resolvedWt = path.resolve(worktreePath);
+    const unlinkInDir = async (dir: string): Promise<void> => {
+      for (const depName of LINKABLE_DEP_DIRS) {
+        const candidate = path.join(dir, depName);
+        const st = await fs.lstat(candidate).catch(() => null);
+        if (st?.isSymbolicLink()) {
+          await fs.unlink(candidate).catch(() => undefined);
+        }
+      }
+    };
+
+    await unlinkInDir(resolvedWt);
+    const topEntries = await fs.readdir(resolvedWt, { withFileTypes: true }).catch(() => []);
+    for (const entry of topEntries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) {
+        continue;
+      }
+      const subDir = path.join(resolvedWt, entry.name);
+      await unlinkInDir(subDir);
+      if (MONOREPO_CONTAINERS.has(entry.name)) {
+        const nestedEntries = await fs.readdir(subDir, { withFileTypes: true }).catch(() => []);
+        for (const nested of nestedEntries) {
+          if (nested.isDirectory() && !nested.name.startsWith('.')) {
+            await unlinkInDir(path.join(subDir, nested.name));
+          }
+        }
+      }
+    }
   }
 
   async createRunWorktrees(
@@ -98,6 +208,7 @@ export class WorktreeManager {
     const stagingWorktreePath = path.join(runRootDir, '_staging');
 
     await this.addWorktree(resolvedRepo, stagingWorktreePath, stagingBranch, baseCommit);
+    await this.linkRepoDependencies(resolvedRepo, stagingWorktreePath);
 
     // Unified single worktree: all parallel workers share the session's staging worktree & branch
     // with strictly disjoint ownedPaths and serialized commits for clean linear Git history.
@@ -130,6 +241,7 @@ export class WorktreeManager {
     _newRunId: string,
     workerIds: string[]
   ): Promise<RunWorktreeContext> {
+    await this.linkRepoDependencies(persisted.repoDir, persisted.stagingWorktreePath);
     const stagingHead = await getHeadCommit(persisted.stagingWorktreePath);
     const workers: WorkerWorktreeHandle[] = workerIds.map((workerId) => ({
       workerId,
@@ -184,6 +296,7 @@ export class WorktreeManager {
     await runGit(ctx.stagingWorktreePath, ['merge', '--abort']);
     await runGit(ctx.stagingWorktreePath, ['reset', '--hard', resetTarget], { check: true });
     await runGit(ctx.stagingWorktreePath, ['clean', '-fd'], { check: true });
+    await this.linkRepoDependencies(ctx.repoDir, ctx.stagingWorktreePath);
   }
 
   /**
@@ -213,7 +326,7 @@ export class WorktreeManager {
       await fs.rm(path.join(info.stagingWorktreePath, normPath), { force: true }).catch(() => undefined);
     }
 
-    const status = await runGit(info.stagingWorktreePath, ['status', '--porcelain']);
+    const status = await runGit(info.stagingWorktreePath, ['status', '--porcelain', '--', normPath]);
     if (status.stdout.trim().length > 0) {
       await runGit(info.stagingWorktreePath, ['add', '-A', '--', normPath]);
       await runGit(
@@ -282,6 +395,7 @@ export class WorktreeManager {
    * Removes a session's persisted staging worktree and branch.
    */
   async cleanupStaging(info: PersistedWorktreeInfo): Promise<void> {
+    await this.unlinkWorktreeDependencySymlinks(info.stagingWorktreePath).catch(() => undefined);
     await runGit(info.repoDir, ['worktree', 'remove', '--force', info.stagingWorktreePath]);
     await fs.rm(info.stagingWorktreePath, { recursive: true, force: true }).catch(() => undefined);
     await runGit(info.repoDir, ['branch', '-D', info.stagingBranch]);

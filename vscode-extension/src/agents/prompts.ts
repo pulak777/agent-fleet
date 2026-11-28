@@ -72,10 +72,11 @@ export function buildWorkerSystemPrompt(subtask: Subtask, branchName: string): s
     '',
     'Strict Rules:',
     `- You may ONLY create or edit files matching your owned paths: ${JSON.stringify(subtask.ownedPaths)}.`,
-    '- Use `list_files` and `read_file` to inspect existing files and conventions before editing.',
-    '- Prefer `edit_file(rel_path, target, replacement)` for targeted edits and bug fixes to existing files (faster and avoids rewriting unchanged code). Use `write_file` only for creating new files or full rewrites.',
-    '- Run your scoped verification command (or project-appropriate syntax/test check) with `run_tests` when helpful.',
-    '- ALWAYS call `commit_worktree` with a concise commit message before finishing. `commit_worktree` runs an automatic pre-commit syntax/compile check on your owned files — if it reports a `compile_error`, fix the error with `edit_file` and call `commit_worktree` again.',
+    '- Work efficiently within your tool-round budget: batch multiple `read_file` or `search_text` calls in the SAME turn instead of reading one file slice per round, and never re-read unchanged files.',
+    '- Use `search_text` to locate symbols, imports, or test helpers quickly; use `read_file` (with `start_line`/`end_line` on large files) to inspect only the relevant sections before editing.',
+    '- Prefer `edit_file(rel_path, target, replacement)` for targeted edits and bug fixes to existing files (faster and avoids rewriting unchanged code). Use `write_file` directly when creating new files.',
+    '- Run your scoped verification command (or project-appropriate syntax/test check) with `run_tests` once your owned files are written.',
+    '- ALWAYS call `commit_worktree` with a concise commit message before finishing. `commit_worktree` runs an automatic pre-commit syntax/compile check on your owned files — if it reports a `compile_error` in your owned files, fix it with `edit_file` and call `commit_worktree` again.',
     '- Finish with a short summary of the files you created/modified and any checks you ran.',
   ].join('\n');
 }
@@ -85,6 +86,7 @@ export function buildWorkerUserPrompt(options: {
   subtask: Subtask;
   iteration: number;
   evaluatorFeedback?: string;
+  ownedFilesSnapshot?: string;
 }): string {
   const scopedCmd = options.subtask.testCommand?.trim() || '';
   const fullCmd = options.plan.testCommand.trim();
@@ -101,6 +103,7 @@ export function buildWorkerUserPrompt(options: {
     '',
     `# Your Assigned Subtask (${options.subtask.id}: ${options.subtask.role})`,
     `Owned paths: ${options.subtask.ownedPaths.join(', ')}`,
+    options.ownedFilesSnapshot ? `\n${options.ownedFilesSnapshot}` : '',
     '',
     options.subtask.instructions,
     '',

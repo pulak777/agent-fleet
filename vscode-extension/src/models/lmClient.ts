@@ -205,6 +205,7 @@ export class VsCodeLmClient implements LmClient {
     let totalOutputTokens = 0;
     let toolCallsExecuted = 0;
     let finalText = '';
+    let hitToolRoundLimit = false;
 
     const { source, dispose } = toCancellationToken(options.signal);
     try {
@@ -223,13 +224,33 @@ export class VsCodeLmClient implements LmClient {
           : {};
 
         let finalInstruction: string | undefined;
+        const remainingToolRounds = maxToolRounds - round;
         if (isFinalRound && lmTools) {
+          hitToolRoundLimit = true;
           this.onDebugLog?.(
             `LM:${options.role}`,
             `Reached max tool rounds (${maxToolRounds}); folding tool history into working memory for final response.`
           );
-          finalInstruction =
-            '[FINAL ROUND] You have reached the tool call limit. Do not call any more tools. Produce your final required response now based on the Completed Earlier Steps in Working Memory.';
+          if (options.role === 'planner') {
+            finalInstruction =
+              '[FINAL ROUND] Tool inspection rounds are complete. Do not call any more tools. Output ONLY the required valid JSON ExecutionPlan object (wrapped in ```json ... ```) now based on the workspace map and Completed Earlier Steps.';
+          } else if (options.role === 'worker') {
+            finalInstruction =
+              '[FINAL ROUND] Tool execution rounds are complete. Do not call any more tools (any uncommitted edits to your owned files on disk will be auto-committed automatically). Provide a concise factual summary of the files you created/modified and any remaining items.';
+          } else {
+            finalInstruction =
+              '[FINAL ROUND] Tool rounds are complete. Do not call any more tools. Produce your final required response now based on the Completed Earlier Steps in Working Memory.';
+          }
+        } else if (allowToolsThisRound && maxToolRounds >= 6 && round > 0 && remainingToolRounds <= 3) {
+          if (options.role === 'worker') {
+            finalInstruction =
+              `[TOOL BUDGET WARNING — ${remainingToolRounds} tool round(s) remaining] ` +
+              `Stop exploratory reading or searching. Immediately finish writing/editing your owned files and call commit_worktree now before tools are disabled.`;
+          } else if (options.role === 'planner') {
+            finalInstruction =
+              `[TOOL BUDGET WARNING — ${remainingToolRounds} tool round(s) remaining] ` +
+              `Stop calling inspection tools and output your final JSON ExecutionPlan (wrapped in \`\`\`json ... \`\`\`) now.`;
+          }
         }
 
         // On final round (tools omitted), fold all raw tool turns into Working Memory so no provider rejects tool_calls without `tools`
@@ -247,6 +268,7 @@ export class VsCodeLmClient implements LmClient {
             maxInputTokens,
             toolSchemaTokens: allowToolsThisRound ? toolSchemaTokens : 0,
             aggressiveness: level,
+            isFinalRound: Boolean(isFinalRound && lmTools),
           });
 
           basePromptText = compacted.basePromptText;
@@ -382,6 +404,7 @@ export class VsCodeLmClient implements LmClient {
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       toolCallsExecuted,
+      ...(hitToolRoundLimit ? { hitToolRoundLimit: true } : {}),
     };
   }
 }

@@ -224,6 +224,7 @@ export interface FleetSettings {
   workerModelId: string;
   maxWorkers: number;
   maxIterations: number;
+  maxWorkerToolRounds?: number;
   reviewOnPass: boolean;
   testCommand: string;
   testTimeoutSeconds: number;
@@ -257,6 +258,7 @@ export interface LmResponse {
   inputTokens: number;
   outputTokens: number;
   toolCallsExecuted: number;
+  hitToolRoundLimit?: boolean;
 }
 
 export interface LmClient {

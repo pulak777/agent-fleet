@@ -957,6 +957,7 @@ export class FleetOrchestrator {
           iteration: effectiveWorkerIter,
           evaluatorFeedback: feedbackByWorker[subtask.id],
           testTimeoutMs,
+          maxToolRounds: settings.maxWorkerToolRounds ?? 35,
           modelId: settings.workerModelId || undefined,
           signal: abortController.signal,
           onToolCall: (workerId, toolName) => {

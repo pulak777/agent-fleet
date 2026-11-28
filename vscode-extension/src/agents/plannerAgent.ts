@@ -65,7 +65,7 @@ export async function runPlannerAgent(options: PlannerRunOptions): Promise<Plann
       systemPrompt,
       userPrompt,
       tools,
-      maxToolRounds: 12,
+      maxToolRounds: 16,
       onToolCall: options.onToolCall,
       signal: options.signal,
     });

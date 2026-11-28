@@ -33,6 +33,8 @@ export interface CompactionInput {
   toolSchemaTokens: number;
   /** 0 = normal proactive compaction, 1 = aggressive retry, 2 = emergency flush (0 raw tool turns). */
   aggressiveness?: 0 | 1 | 2;
+  /** True on the final post-tool summary round where tools are disabled. */
+  isFinalRound?: boolean;
 }
 
 export interface CompactionOutcome {
@@ -141,12 +143,12 @@ export function extractCodeSignatures(content: string, maxSignatures = 12): stri
  */
 export function getToolResultCharLimit(maxInputTokens: number): number {
   if (maxInputTokens > 0 && maxInputTokens <= 16_000) {
-    return 2_800;
+    return 3_600;
   }
   if (maxInputTokens > 0 && maxInputTokens <= 32_000) {
-    return 5_500;
+    return 7_500;
   }
-  return 11_000;
+  return 14_000;
 }
 
 /**
@@ -170,15 +172,25 @@ export function shapeToolResultForContext(
       shaped.stderr = `... [earlier stderr omitted]\n${shaped.stderr.slice(-tailBudget)}`;
     }
   } else if (toolName === 'read_file' && typeof shaped.content === 'string') {
-    const contentBudget = Math.max(800, maxChars - 220);
+    const contentBudget = Math.max(800, maxChars - 260);
     if (shaped.content.length > contentBudget) {
       const headLen = Math.floor(contentBudget * 0.72);
       const tailLen = contentBudget - headLen;
       const totalChars = shaped.content.length;
+      const headSlice = shaped.content.slice(0, headLen);
+      const tailSlice = shaped.content.slice(-tailLen);
+      const baseStartLine = typeof shaped.startLine === 'number' ? shaped.startLine : 1;
+      const totalLines =
+        typeof shaped.totalLines === 'number'
+          ? shaped.totalLines
+          : baseStartLine + shaped.content.split(/\r?\n/).length - 1;
+      const endLine = typeof shaped.endLine === 'number' ? shaped.endLine : totalLines;
+      const omittedStart = baseStartLine + Math.max(1, headSlice.split(/\r?\n/).length - 1);
+      const omittedEnd = Math.max(omittedStart, endLine - tailSlice.split(/\r?\n/).length + 1);
       shaped.content =
-        `${shaped.content.slice(0, headLen)}\n` +
-        `... [truncated ${totalChars - contentBudget} chars; use read_file with start_line/end_line for specific sections] ...\n` +
-        `${shaped.content.slice(-tailLen)}`;
+        `${headSlice}\n` +
+        `... [truncated ${totalChars - contentBudget} chars (approx lines ${omittedStart}..${omittedEnd} of ${totalLines}); use read_file with start_line/end_line (e.g. start_line=${omittedStart}, end_line=${Math.min(totalLines, omittedStart + 120)}) for specific sections] ...\n` +
+        `${tailSlice}`;
     }
   } else if (toolName === 'list_files' && Array.isArray(shaped.files)) {
     const maxItems = maxChars <= 3000 ? 60 : 140;
@@ -333,14 +345,20 @@ export function summarizeToolCallForLedger(
   };
 }
 
-export function renderWorkingMemoryBlock(ledger: LedgerEntry[]): string {
+export function renderWorkingMemoryBlock(
+  ledger: LedgerEntry[],
+  options?: { isFinalRound?: boolean }
+): string {
   if (ledger.length === 0) {
     return '';
   }
+  const footer = options?.isFinalRound
+    ? 'Note: Any owned files marked SAVED or PATCHED above remain on disk in the session Git worktree (and uncommitted owned edits are auto-committed automatically). Summarize your completed changes concisely without calling tools.'
+    : 'Note: Files marked SAVED or PATCHED above already exist in your isolated Git worktree. Continue from here without repeating finished work; call read_file if you need to re-inspect a specific file, and call commit_worktree before finishing.';
   const lines = [
     '[COMPACTED WORKING MEMORY — Completed Earlier Steps]',
     ...ledger.map((e) => `- [R${e.round}] ${e.summary}`),
-    'Note: Files marked SAVED above already exist in your isolated Git worktree. Continue from here without repeating finished work; call read_file if you need to re-inspect a specific file, and call commit_worktree before finishing.',
+    footer,
   ];
   return lines.join('\n');
 }
@@ -415,8 +433,10 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
     }
   }
 
+  const wmOptions = { isFinalRound: Boolean(input.isFinalRound) };
+
   const measureTotal = (): number => {
-    const wm = renderWorkingMemoryBlock(ledger);
+    const wm = renderWorkingMemoryBlock(ledger, wmOptions);
     let total = 32 + estimateTextTokens(basePromptText) + (wm ? 24 + estimateTextTokens(wm) : 0);
     for (const t of turns) {
       total += estimateTurnTokens(t);
@@ -447,7 +467,10 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
 
   // Pass 3: If ledger itself is large, prune oldest low-priority (read/list/search) entries first
   const ledgerBudget = Math.max(400, Math.floor(targetBudget * 0.35));
-  while (estimateTextTokens(renderWorkingMemoryBlock(ledger)) > ledgerBudget && ledger.length > 4) {
+  while (
+    estimateTextTokens(renderWorkingMemoryBlock(ledger, wmOptions)) > ledgerBudget &&
+    ledger.length > 4
+  ) {
     const normalIdx = ledger.findIndex((e) => e.priority === 'normal');
     if (normalIdx >= 0) {
       ledger.splice(normalIdx, 1);
@@ -460,7 +483,7 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
   total = measureTotal();
 
   // Pass 4: If basePromptText alone exceeds remaining budget (e.g. massive Evaluator diff on 12K model), middle-truncate it
-  const wmTokens = estimateTextTokens(renderWorkingMemoryBlock(ledger));
+  const wmTokens = estimateTextTokens(renderWorkingMemoryBlock(ledger, wmOptions));
   const maxBaseTokens = Math.max(800, targetBudget - wmTokens - 80);
   if (estimateTextTokens(basePromptText) > maxBaseTokens) {
     basePromptText = truncateMiddle(basePromptText, Math.floor(maxBaseTokens * 3.0));
@@ -472,7 +495,7 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
     basePromptText,
     ledger,
     turns,
-    workingMemoryBlock: renderWorkingMemoryBlock(ledger),
+    workingMemoryBlock: renderWorkingMemoryBlock(ledger, wmOptions),
     estimatedTokens: total,
     targetBudget,
     didCompact,
