@@ -4,42 +4,58 @@ import { WorktreeManager } from './git/worktreeManager';
 import { VsCodeLmClient, VsCodeModelCatalog } from './models/lmClient';
 import { readFleetSettings, updateRoleModelSetting } from './settings';
 import type { ModelRole } from './types';
-import { registerFleetChatParticipant } from './ui/chatParticipant';
+import { registerFleetLanguageModelTools } from './tools/fleetLmTools';
 import {
   DiffReviewController,
   FLEET_GIT_SCHEME,
   FleetGitContentProvider,
 } from './ui/diffReview';
+import { FleetOutputLogger } from './ui/outputLogger';
 import { FleetStatusBar } from './ui/statusBar';
 import { FleetWebviewProvider } from './ui/webviewProvider';
 
 export function activate(context: vscode.ExtensionContext): void {
+  const logger = new FleetOutputLogger('Agent Fleet');
+  logger.info('Extension', 'Agent Fleet activated.');
+
   const catalog = new VsCodeModelCatalog();
-  const lmClient = new VsCodeLmClient(catalog, (role: ModelRole) => {
-    const s = readFleetSettings();
-    if (role === 'planner') {
-      return s.plannerModelId || undefined;
-    }
-    if (role === 'evaluator') {
-      return s.evaluatorModelId || undefined;
-    }
-    return s.workerModelId || undefined;
-  });
+  const lmClient = new VsCodeLmClient(
+    catalog,
+    (role: ModelRole) => {
+      const s = readFleetSettings();
+      if (role === 'planner') {
+        return s.plannerModelId || undefined;
+      }
+      if (role === 'evaluator') {
+        return s.evaluatorModelId || undefined;
+      }
+      return s.workerModelId || undefined;
+    },
+    (source, message) => logger.info(source, message)
+  );
 
   const worktreeManager = new WorktreeManager(context.globalStorageUri.fsPath);
-  const orchestrator = new FleetOrchestrator(lmClient, worktreeManager);
+  const orchestrator = new FleetOrchestrator(lmClient, worktreeManager, (source, message, err) => {
+    if (err) {
+      logger.error(source, message, err);
+    } else {
+      logger.info(source, message);
+    }
+  });
   const diffReview = new DiffReviewController(orchestrator);
   const statusBar = new FleetStatusBar();
   const webviewProvider = new FleetWebviewProvider(
     context.extensionUri,
     orchestrator,
     catalog,
-    diffReview
+    diffReview,
+    logger
   );
 
   orchestrator.onDidChangeState((state) => statusBar.update(state));
 
   context.subscriptions.push(
+    logger,
     statusBar,
     vscode.workspace.registerTextDocumentContentProvider(
       FLEET_GIT_SCHEME,
@@ -48,7 +64,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerWebviewViewProvider(FleetWebviewProvider.viewType, webviewProvider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
-    registerFleetChatParticipant({ context, orchestrator, catalog, diffReview }),
+    registerFleetLanguageModelTools({ orchestrator, catalog, diffReview }),
     vscode.lm.onDidChangeChatModels(() => {
       void webviewProvider.postState();
     }),
@@ -134,6 +150,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
     vscode.commands.registerCommand('agentFleet.discardStaging', async () => {
       await diffReview.discardStaging();
+    }),
+
+    vscode.commands.registerCommand('agentFleet.showOutput', () => {
+      logger.show(false);
     }),
 
     {

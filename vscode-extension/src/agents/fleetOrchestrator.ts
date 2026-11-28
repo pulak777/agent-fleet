@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import { detectTestCommand } from '../git/gitRunner';
+import { detectBaseBranch, detectTestCommand } from '../git/gitRunner';
 import { executeMergeGate } from '../git/mergeGate';
 import type { RunWorktreeContext, WorktreeManager } from '../git/worktreeManager';
 import {
@@ -39,7 +39,8 @@ export class FleetOrchestrator {
 
   constructor(
     private readonly lmClient: LmClient,
-    private readonly worktreeManager: WorktreeManager
+    private readonly worktreeManager: WorktreeManager,
+    private readonly externalLog?: (source: string, message: string, err?: unknown) => void
   ) {}
 
   getState(): FleetRunState {
@@ -74,6 +75,7 @@ export class FleetOrchestrator {
       message,
     };
     this.state.logs = [...this.state.logs.slice(-199), entry];
+    this.externalLog?.(`${author}/${tier}`, message);
     this.emit();
   }
 
@@ -140,6 +142,11 @@ export class FleetOrchestrator {
     this.emit();
 
     try {
+      if (!options.planOnly) {
+        // Fail fast before spending high-tier Planner tokens if workspace is not a valid Git repo with commits
+        this.state.baseBranch = await detectBaseBranch(options.workspaceRoot);
+      }
+
       const detectedTestCmd = await detectTestCommand(
         options.workspaceRoot,
         options.settings.testCommand
@@ -160,8 +167,12 @@ export class FleetOrchestrator {
         detectedTestCommand: detectedTestCmd,
         modelId: options.settings.plannerModelId || undefined,
         signal: abortController.signal,
-        onToolCall: (toolName) => {
-          this.appendLog('Planner', 'high', `Called tool \`${toolName}\``);
+        onToolCall: (toolName, input) => {
+          const argPreview = Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
+          this.appendLog('Planner', 'high', `Called tool \`${toolName}\`${argPreview}`);
+        },
+        onLog: (msg) => {
+          this.appendLog('Planner', 'high', msg);
         },
       });
 
@@ -393,6 +404,7 @@ export class FleetOrchestrator {
       } else {
         this.state.phase = 'error';
         this.state.errorMessage = msg;
+        this.externalLog?.('Fleet', `Run failed: ${msg}`, err);
         this.appendLog('Fleet', 'deterministic', `Error: ${msg}`);
       }
       return this.getState();

@@ -75,6 +75,28 @@ export async function detectBaseBranch(repoDir: string, override?: string): Prom
   if (override && override.trim()) {
     return override.trim();
   }
+
+  const inside = await runGit(repoDir, ['rev-parse', '--is-inside-work-tree']);
+  if (inside.returncode !== 0 || inside.stdout.trim() !== 'true') {
+    const detail = (inside.stderr || inside.stdout).trim();
+    throw new GitError(
+      `Workspace folder "${repoDir}" is not a Git repository. Initialize Git and make an initial commit first.${detail ? ` (${detail})` : ''}`,
+      inside.returncode || 1,
+      inside.stdout,
+      inside.stderr
+    );
+  }
+
+  const hasHead = await runGit(repoDir, ['rev-parse', '--verify', 'HEAD']);
+  if (hasHead.returncode !== 0) {
+    throw new GitError(
+      'Git repository has no commits yet. Create an initial commit (e.g. `git add -A && git commit -m "Initial commit"`) before running Agent Fleet.',
+      hasHead.returncode || 1,
+      hasHead.stdout,
+      hasHead.stderr
+    );
+  }
+
   const head = await runGit(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (head.returncode === 0) {
     const branch = head.stdout.trim();
@@ -82,12 +104,30 @@ export async function detectBaseBranch(repoDir: string, override?: string): Prom
       return branch;
     }
   }
+
+  // Detached HEAD: try common default branches, then any local branch, then short commit SHA
   for (const candidate of ['main', 'master']) {
     const res = await runGit(repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${candidate}`]);
     if (res.returncode === 0) {
       return candidate;
     }
   }
+
+  const anyLocal = await runGit(repoDir, [
+    'for-each-ref',
+    '--format=%(refname:short)',
+    '--count=1',
+    'refs/heads/',
+  ]);
+  if (anyLocal.returncode === 0 && anyLocal.stdout.trim()) {
+    return anyLocal.stdout.trim();
+  }
+
+  const shortSha = await runGit(repoDir, ['rev-parse', '--short', 'HEAD']);
+  if (shortSha.returncode === 0 && shortSha.stdout.trim()) {
+    return shortSha.stdout.trim();
+  }
+
   throw new GitError('Could not detect a valid Git base branch in repository.', 1, '', '');
 }
 

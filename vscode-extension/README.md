@@ -26,7 +26,7 @@ Press **F5** in VS Code with `vscode-extension/` open to launch an Extension Dev
 
 ## Usage in VS Code
 
-- **Chat Participant**: In VS Code Chat, invoke `@fleet <your task>` (supports `#file` and `#selection`), `@fleet /plan <task>`, `@fleet /review`, or `@fleet /models`.
+- **Language Model Tools (Chat / Copilot Agent)**: In VS Code Chat, reference `#fleetRun <your task>`, `#fleetPlan <your task>`, `#fleetReview`, or `#fleetModels` (or let the chat agent invoke the `agentFleet_*` tools automatically alongside `#file` / `#selection` context attachments).
 - **Sidebar Panel**: Open **Agent Fleet** in the Activity Bar to:
   - Select your **Planner (High)**, **Evaluator (High)**, and **Workers (Low)** models directly from `vscode.lm`.
   - Watch the live pipeline graph, parallel worker lanes, and **Low-Tier Token Offload** meter.

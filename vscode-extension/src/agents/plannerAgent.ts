@@ -14,6 +14,7 @@ export interface PlannerRunOptions {
   modelId?: string;
   signal?: AbortSignal;
   onToolCall?: (toolName: string, input: Record<string, unknown>) => void;
+  onLog?: (message: string) => void;
 }
 
 export interface PlannerRunResult {
@@ -73,10 +74,14 @@ export async function runPlannerAgent(options: PlannerRunOptions): Promise<Plann
       return { plan, response, totalInputTokens, totalOutputTokens, calls };
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+      const preview = response.text.trim().slice(0, 220).replace(/\s+/g, ' ');
+      options.onLog?.(
+        `Attempt ${attempt}/2 rejected (${lastError}). Response preview: "${preview || '<empty>'}"`
+      );
       userPrompt =
         `${options.userPrompt}${contextBlock}\n\n` +
         `Your previous plan was rejected due to a schema or ownership error: ${lastError}\n` +
-        `Please return a corrected JSON ExecutionPlan with strictly disjoint ownedPaths.`;
+        `Please return ONLY a valid JSON ExecutionPlan with strictly disjoint ownedPaths.`;
     }
   }
 

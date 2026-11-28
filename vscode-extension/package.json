@@ -27,34 +27,91 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "package": "npm run build && vsce package --no-dependencies"
+    "package": "npm run build && node --experimental-require-module ./node_modules/@vscode/vsce/vsce package --no-dependencies"
   },
   "contributes": {
-    "chatParticipants": [
+    "languageModelTools": [
       {
-        "id": "agent-fleet.fleet",
-        "name": "fleet",
-        "fullName": "Agent Fleet",
-        "description": "Tiered multi-agent coding fleet (High-tier Planner & Evaluator, Low-tier Parallel Workers)",
-        "isSticky": true,
-        "commands": [
-          {
-            "name": "run",
-            "description": "Plan, execute in parallel worktrees, test, and evaluate a coding task"
+        "name": "agentFleet_run",
+        "displayName": "Agent Fleet: Run Task",
+        "toolReferenceName": "fleetRun",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(rocket)",
+        "userDescription": "Plan, execute in parallel Git worktrees, test, and evaluate a coding task with Agent Fleet",
+        "modelDescription": "Orchestrates a tiered multi-agent coding fleet in isolated Git worktrees: a high-capability Planner partitions the task into disjoint file-ownership subtasks, lower-capability Workers execute them in parallel, a deterministic Merge & Test Gate verifies tests, and a high-capability Evaluator reviews the staged diff. Use this when the user wants Agent Fleet to implement, refactor, or test a coding task end-to-end.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "The coding task to plan, execute in parallel worktrees, test, and evaluate."
+            },
+            "contextFiles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Optional workspace-relative file paths to include as additional context for the Planner."
+            }
           },
-          {
-            "name": "plan",
-            "description": "Generate and preview the disjoint parallel subtask plan without editing files"
+          "required": [
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "agentFleet_plan",
+        "displayName": "Agent Fleet: Preview Plan",
+        "toolReferenceName": "fleetPlan",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(list-tree)",
+        "userDescription": "Generate and preview the disjoint parallel subtask plan without editing files",
+        "modelDescription": "Runs only the high-capability Agent Fleet Planner to inspect the workspace and produce a disjoint parallel subtask execution plan with file ownership, without modifying any files or spawning workers.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "description": "The coding task to decompose into parallel subtasks."
+            },
+            "contextFiles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Optional workspace-relative file paths to include as additional context."
+            }
           },
-          {
-            "name": "review",
-            "description": "Open native diff review for the latest staged fleet changes"
-          },
-          {
-            "name": "models",
-            "description": "Show or configure High-tier (Planner/Evaluator) and Low-tier (Worker) models"
-          }
-        ]
+          "required": [
+            "task"
+          ]
+        }
+      },
+      {
+        "name": "agentFleet_review",
+        "displayName": "Agent Fleet: Review Staged Diff",
+        "toolReferenceName": "fleetReview",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(diff)",
+        "userDescription": "Open native VS Code diff review for the latest staged Agent Fleet changes",
+        "modelDescription": "Opens native VS Code side-by-side diff editors for all files staged by the latest Agent Fleet run and returns the list of staged changes.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "agentFleet_models",
+        "displayName": "Agent Fleet: Show Tier Models",
+        "toolReferenceName": "fleetModels",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(sparkle)",
+        "userDescription": "Show configured High-tier (Planner/Evaluator) and Low-tier (Worker) vscode.lm models",
+        "modelDescription": "Lists the currently configured or auto-selected VS Code Language Models for Agent Fleet's Planner (high tier), Evaluator (high tier), and parallel Workers (low tier), along with the total count of available models.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
       }
     ],
     "viewsContainers": {
@@ -103,6 +160,10 @@
       {
         "command": "agentFleet.discardStaging",
         "title": "Agent Fleet: Discard Staged Changes"
+      },
+      {
+        "command": "agentFleet.showOutput",
+        "title": "Agent Fleet: Show Debug Output Log"
       }
     ],
     "configuration": {

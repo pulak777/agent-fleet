@@ -85,12 +85,17 @@ function toCancellationToken(signal?: AbortSignal): {
 export class VsCodeLmClient implements LmClient {
   constructor(
     private readonly catalog: VsCodeModelCatalog,
-    private readonly getConfiguredModelId: (role: ModelRole) => string | undefined
+    private readonly getConfiguredModelId: (role: ModelRole) => string | undefined,
+    private readonly onDebugLog?: (source: string, message: string) => void
   ) {}
 
   async sendRequest(options: LmRequestOptions): Promise<LmResponse> {
     const configuredId = options.modelId || this.getConfiguredModelId(options.role);
     const model = await this.catalog.resolveChatModel(options.role, configuredId);
+    this.onDebugLog?.(
+      `LM:${options.role}`,
+      `Resolved model "${model.name}" (id=${model.id}, family=${model.family}, maxInput=${model.maxInputTokens})`
+    );
 
     const messages: vscode.LanguageModelChatMessage[] = [
       vscode.LanguageModelChatMessage.User(
@@ -131,12 +136,26 @@ export class VsCodeLmClient implements LmClient {
           }
         }
 
-        const requestOptions: vscode.LanguageModelChatRequestOptions = lmTools
-          ? {
-              tools: lmTools,
-              toolMode: vscode.LanguageModelChatToolMode.Auto,
-            }
-          : {};
+        const isFinalRound = round === maxToolRounds;
+        const requestOptions: vscode.LanguageModelChatRequestOptions =
+          lmTools && !isFinalRound
+            ? {
+                tools: lmTools,
+                toolMode: vscode.LanguageModelChatToolMode.Auto,
+              }
+            : {};
+
+        if (isFinalRound && lmTools) {
+          this.onDebugLog?.(
+            `LM:${options.role}`,
+            `Reached max tool rounds (${maxToolRounds}); requesting final text response without tools.`
+          );
+          messages.push(
+            vscode.LanguageModelChatMessage.User(
+              'You have reached the tool call limit. Do not call any more tools. Produce your final required response now based on what you have already inspected.'
+            )
+          );
+        }
 
         const response = await model.sendRequest(messages, requestOptions, source.token);
 
@@ -161,7 +180,12 @@ export class VsCodeLmClient implements LmClient {
           finalText = roundText;
         }
 
-        if (toolCalls.length === 0 || round === maxToolRounds) {
+        this.onDebugLog?.(
+          `LM:${options.role}`,
+          `Round ${round + 1}: ${roundText.length} chars, ${toolCalls.length} tool call(s)`
+        );
+
+        if (toolCalls.length === 0 || isFinalRound) {
           break;
         }
 
