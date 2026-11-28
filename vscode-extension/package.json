@@ -162,6 +162,10 @@
         "title": "Agent Fleet: Open Session Plan (plan.md)"
       },
       {
+        "command": "agentFleet.planHistory",
+        "title": "Agent Fleet: Browse & Compare Plan Versions"
+      },
+      {
         "command": "agentFleet.openEvalReport",
         "title": "Agent Fleet: Open Session Evaluation Report"
       },

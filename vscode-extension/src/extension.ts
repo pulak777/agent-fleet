@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { FleetOrchestrator } from './agents/fleetOrchestrator';
 import { WorktreeManager } from './git/worktreeManager';
 import { VsCodeLmClient, VsCodeModelCatalog } from './models/lmClient';
+import { formatPlanSourceLabel } from './sessions/markdownArtifacts';
 import { SessionStore } from './sessions/sessionStore';
 import { readFleetSettings, updateRoleModelSetting } from './settings';
 import { registerFleetLanguageModelTools } from './tools/fleetLmTools';
@@ -245,6 +246,117 @@ export function activate(context: vscode.ExtensionContext): void {
 
     vscode.commands.registerCommand('agentFleet.openPlan', async () => {
       await diffReview.openPlanDocument(undefined, false);
+    }),
+
+    vscode.commands.registerCommand('agentFleet.planHistory', async () => {
+      const active = orchestrator.getActiveSession();
+      if (!active || (active.planVersions?.length ?? 0) === 0) {
+        vscode.window.showInformationMessage('Agent Fleet: Active session has no plan versions yet.');
+        return;
+      }
+      const versions = active.planVersions;
+      const latestVer = active.currentPlanVersion;
+      const picked = await vscode.window.showQuickPick(
+        [...versions].reverse().map((pv) => {
+          const isCurrent = pv.version === latestVer;
+          const iterDesc =
+            pv.iterationsUsed.length > 0
+              ? pv.iterationsUsed.map((it) => `Run #${it.runNumber} Iter ${it.iteration}`).join(', ')
+              : 'Not executed yet';
+          return {
+            label: `${isCurrent ? '$(check) ' : ''}v${pv.version} — ${formatPlanSourceLabel(pv.source)}${isCurrent ? ' (Active)' : ''}`,
+            description: iterDesc,
+            detail: pv.reason || pv.plan.summary,
+            version: pv.version,
+          };
+        }),
+        {
+          title: `Agent Fleet — Plan Versions (${active.title})`,
+          placeHolder: 'Select a plan version to open, compare, or restore',
+        }
+      );
+      if (!picked) {
+        return;
+      }
+
+      const idx = versions.findIndex((v) => v.version === picked.version);
+      const prevVer = idx > 0 ? versions[idx - 1].version : null;
+      const isHistorical = picked.version !== latestVer;
+
+      interface PlanVersionActionItem extends vscode.QuickPickItem {
+        action: 'open' | 'preview' | 'diffPrev' | 'diffActive' | 'restore' | 'history';
+      }
+      const actions: PlanVersionActionItem[] = [
+        {
+          label: `$(file) Open Plan v${picked.version} in Editor`,
+          action: 'open',
+        },
+        {
+          label: `$(open-preview) Preview Plan v${picked.version} Markdown`,
+          action: 'preview',
+        },
+      ];
+      if (prevVer !== null) {
+        actions.push({
+          label: `$(diff) Compare v${prevVer} ↔ v${picked.version} (Diff)`,
+          action: 'diffPrev',
+        });
+      }
+      if (isHistorical) {
+        actions.push({
+          label: `$(diff) Compare v${picked.version} ↔ Active v${latestVer} (Diff)`,
+          action: 'diffActive',
+        });
+        if (!orchestrator.isSessionRunning(active.sessionId)) {
+          actions.push({
+            label: `$(history) Restore v${picked.version} as Active Plan (plan.md)`,
+            action: 'restore',
+          });
+        }
+      }
+      if (versions.length > 1) {
+        actions.push({
+          label: '$(book) Open Full Plan Version History (plan-history.md)',
+          action: 'history',
+        });
+      }
+
+      const chosen = await vscode.window.showQuickPick(actions, {
+        title: `Plan v${picked.version} Actions — ${active.title}`,
+        placeHolder: 'Choose an action for this plan version',
+      });
+      if (!chosen) {
+        return;
+      }
+
+      switch (chosen.action) {
+        case 'open':
+          await diffReview.openPlanDocument(active.sessionId, false, picked.version);
+          break;
+        case 'preview':
+          await diffReview.openPlanDocument(active.sessionId, true, picked.version);
+          break;
+        case 'diffPrev':
+          if (prevVer !== null) {
+            await diffReview.openPlanVersionDiff(prevVer, picked.version, active.sessionId);
+          }
+          break;
+        case 'diffActive':
+          await diffReview.openPlanVersionDiff(picked.version, latestVer, active.sessionId);
+          break;
+        case 'restore':
+          await orchestrator.restoreSessionPlanVersion({
+            sessionId: active.sessionId,
+            version: picked.version,
+          });
+          vscode.window.showInformationMessage(
+            `Agent Fleet: Restored Plan v${picked.version} as active plan.md.`
+          );
+          break;
+        case 'history':
+          await diffReview.openPlanHistoryDocument(active.sessionId, true);
+          break;
+      }
     }),
 
     vscode.commands.registerCommand('agentFleet.openEvalReport', async () => {

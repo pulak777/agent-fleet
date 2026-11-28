@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   parsePlanFromMarkdown,
   serializeEvalReportsToMarkdown,
+  serializePlanHistoryToMarkdown,
   serializePlanToMarkdown,
+  stampPlanVersionInMarkdown,
+  stripPlanVersionHeader,
 } from '../sessions/markdownArtifacts';
-import type { EvalReportRecord, ExecutionPlan } from '../types';
+import type { EvalReportRecord, ExecutionPlan, PlanVersionRecord } from '../types';
 
 describe('markdownArtifacts', () => {
   it('round-trips ExecutionPlan to plan.md and back, preserving code fences with # comments', () => {
@@ -161,5 +164,163 @@ Also edit helper inside shared.
     expect(md).toContain('Off-by-one comparison in consume()');
     expect(md).toContain('Use `tokens < 1` instead of `tokens < 0`.');
     expect(md).toContain('AssertionError: expected 429 got 200');
+  });
+
+  it('stamps, strips, round-trips, and renders versioned plans and plan-history.md across iterations', () => {
+    const basePlan: ExecutionPlan = {
+      summary: 'Build auth middleware',
+      testCommand: 'npm test',
+      acceptanceCriteria: ['Validates JWT signature'],
+      subtasks: [
+        {
+          id: 'worker-auth',
+          role: 'Auth Middleware',
+          ownedPaths: ['src/auth.ts'],
+          instructions: 'Verify HS256 token.',
+        },
+      ],
+    };
+
+    const v1Md = serializePlanToMarkdown(basePlan, {
+      prompt: 'Implement JWT auth',
+      version: 1,
+      source: 'initial',
+      runNumber: 1,
+      iteration: 1,
+      reason: 'Initial plan for Run #1 · Iteration 1',
+    });
+    expect(v1Md).toContain('> **Plan Version**: v1 — Run #1 · Iteration 1 — Initial plan');
+    expect(parsePlanFromMarkdown(v1Md)).toEqual(basePlan);
+
+    const restamped = stampPlanVersionInMarkdown(v1Md, {
+      version: 2,
+      source: 'manual',
+      reason: 'Manual plan.md edit',
+    });
+    expect(restamped).toContain('> **Plan Version**: v2 — Manual plan.md edit');
+    expect(restamped).not.toContain('v1 —');
+    expect(stripPlanVersionHeader(v1Md)).toBe(stripPlanVersionHeader(restamped));
+
+    const v2Plan: ExecutionPlan = {
+      ...basePlan,
+      subtasks: [
+        {
+          id: 'worker-auth',
+          role: 'Auth Middleware',
+          ownedPaths: ['src/auth.ts'],
+          instructions: 'Verify RS256 and HS256 tokens.',
+        },
+      ],
+    };
+    const v2Md = serializePlanToMarkdown(v2Plan, {
+      prompt: 'Implement JWT auth',
+      version: 2,
+      source: 'iteration_refinement',
+      runNumber: 1,
+      iteration: 2,
+      reason: 'Refined for Run #1 · Iteration 2 (evaluator requested replan)',
+    });
+
+    const versions: PlanVersionRecord[] = [
+      {
+        version: 1,
+        timestamp: '2026-11-28T20:00:00.000Z',
+        source: 'initial',
+        reason: 'Initial plan for Run #1 · Iteration 1',
+        runNumber: 1,
+        iteration: 1,
+        iterationsUsed: [{ runNumber: 1, iteration: 1 }],
+        plan: basePlan,
+        markdown: v1Md,
+        filePath: '/tmp/plan-v1.md',
+        plannerModelId: 'High Opus',
+        inputTokens: 120,
+        outputTokens: 80,
+      },
+      {
+        version: 2,
+        timestamp: '2026-11-28T20:02:00.000Z',
+        source: 'iteration_refinement',
+        reason: 'Refined for Run #1 · Iteration 2 (evaluator requested replan)',
+        runNumber: 1,
+        iteration: 2,
+        iterationsUsed: [
+          { runNumber: 1, iteration: 2 },
+          { runNumber: 1, iteration: 3 },
+        ],
+        plan: v2Plan,
+        markdown: v2Md,
+        filePath: '/tmp/plan-v2.md',
+        plannerModelId: 'High Opus',
+        inputTokens: 140,
+        outputTokens: 90,
+      },
+    ];
+
+    const historyMd = serializePlanHistoryToMarkdown({
+      sessionTitle: 'JWT Auth Session',
+      prompt: 'Implement JWT auth',
+      versions,
+      currentVersion: 2,
+    });
+    expect(historyMd).toContain('# Plan Version History — JWT Auth Session');
+    expect(historyMd).toContain('**Active Plan Version**: `v2` (2 total versions)');
+    expect(historyMd).toContain('| `v1` | Initial Plan | Run #1 · Iter 1 | Run #1 · Iter 1 |');
+    expect(historyMd).toContain(
+      '| `v2` **(active)** | Iteration Refinement | Run #1 · Iter 2 | Run #1 · Iter 2, Run #1 · Iter 3 |'
+    );
+
+    const evalWithPlanVer = serializeEvalReportsToMarkdown({
+      sessionTitle: 'JWT Auth Session',
+      prompt: 'Implement JWT auth',
+      plan: v2Plan,
+      currentPlanVersion: 2,
+      reports: [
+        {
+          id: 'ev1',
+          runNumber: 1,
+          iteration: 1,
+          planVersion: 1,
+          timestamp: '2026-11-28T20:01:00.000Z',
+          gateSucceeded: false,
+          gateSummary: 'Tests failed',
+          failureLog: '',
+          verdict: {
+            approved: false,
+            score: 0.4,
+            summary: 'Missing RS256',
+            issues: ['RS256 missing'],
+            feedbackByWorker: {},
+          },
+          changedFiles: [],
+          inputTokens: 50,
+          outputTokens: 30,
+        },
+        {
+          id: 'ev2',
+          runNumber: 1,
+          iteration: 2,
+          planVersion: 2,
+          timestamp: '2026-11-28T20:03:00.000Z',
+          gateSucceeded: true,
+          gateSummary: 'Tests passed',
+          failureLog: '',
+          verdict: {
+            approved: true,
+            score: 0.98,
+            summary: 'All good',
+            issues: [],
+            feedbackByWorker: {},
+          },
+          changedFiles: [{ status: 'M', path: 'src/auth.ts' }],
+          inputTokens: 60,
+          outputTokens: 30,
+        },
+      ],
+    });
+    expect(evalWithPlanVer).toContain('**Active Plan (v2)**: Build auth middleware');
+    expect(evalWithPlanVer).toContain('- **Plan Version**: `v1`');
+    expect(evalWithPlanVer).toContain('- **Plan Version**: `v2`');
+    expect(evalWithPlanVer).toContain('| #1 | 2 | PASS | APPROVED | 0.98 | 1 | v2 |');
   });
 });

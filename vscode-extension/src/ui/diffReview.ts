@@ -1,8 +1,10 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FleetOrchestrator } from '../agents/fleetOrchestrator';
 import { isWorkingTreeDirty, runGit } from '../git/gitRunner';
 import type { WorktreeManager } from '../git/worktreeManager';
+import { serializePlanHistoryToMarkdown } from '../sessions/markdownArtifacts';
 
 export const FLEET_GIT_SCHEME = 'agent-fleet-git';
 
@@ -230,9 +232,32 @@ export class DiffReviewController {
     }
   }
 
-  async openPlanDocument(sessionId?: string, preview = false): Promise<void> {
+  async openPlanDocument(sessionId?: string, preview = false, version?: number): Promise<void> {
     const session = this.orchestrator.getSession(sessionId);
-    if (!session?.planFilePath || !session.planMarkdown.trim()) {
+    if (!session) {
+      vscode.window.showInformationMessage('Agent Fleet: No active session.');
+      return;
+    }
+
+    if (typeof version === 'number' && version > 0 && version !== session.currentPlanVersion) {
+      const pv = this.orchestrator.getPlanVersion(version, session.sessionId);
+      if (!pv) {
+        vscode.window.showWarningMessage(`Agent Fleet: Plan version v${version} not found.`);
+        return;
+      }
+      await fs.mkdir(path.dirname(pv.filePath), { recursive: true });
+      await fs.writeFile(pv.filePath, pv.markdown, 'utf8');
+      const uri = vscode.Uri.file(pv.filePath);
+      if (preview) {
+        await vscode.commands.executeCommand('markdown.showPreviewToSide', uri);
+      } else {
+        const doc = await vscode.workspace.openTextDocument(uri);
+        await vscode.window.showTextDocument(doc, { preview: false });
+      }
+      return;
+    }
+
+    if (!session.planFilePath || !session.planMarkdown.trim()) {
       vscode.window.showInformationMessage('Agent Fleet: This session does not have a plan.md yet.');
       return;
     }
@@ -243,6 +268,63 @@ export class DiffReviewController {
       const doc = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(doc, { preview: false });
     }
+  }
+
+  async openPlanHistoryDocument(sessionId?: string, preview = true): Promise<void> {
+    const session = this.orchestrator.getSession(sessionId);
+    if (!session || (session.planVersions?.length ?? 0) === 0) {
+      vscode.window.showInformationMessage('Agent Fleet: No plan versions recorded yet.');
+      return;
+    }
+    const sessionDir = this.orchestrator
+      .getSessionStore()
+      .getSessionArtifactDir(session.workspaceRoot, session.sessionId);
+    await fs.mkdir(sessionDir, { recursive: true });
+    const historyPath = path.join(sessionDir, 'plan-history.md');
+    const historyMd = serializePlanHistoryToMarkdown({
+      sessionTitle: session.title,
+      prompt: session.runState.prompt,
+      versions: session.planVersions,
+      currentVersion: session.currentPlanVersion,
+    });
+    await fs.writeFile(historyPath, historyMd, 'utf8');
+    const uri = vscode.Uri.file(historyPath);
+    if (preview) {
+      await vscode.commands.executeCommand('markdown.showPreviewToSide', uri);
+    } else {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(doc, { preview: false });
+    }
+  }
+
+  async openPlanVersionDiff(
+    fromVersion: number,
+    toVersion: number,
+    sessionId?: string
+  ): Promise<void> {
+    const session = this.orchestrator.getSession(sessionId);
+    if (!session) {
+      return;
+    }
+    const fromPv = this.orchestrator.getPlanVersion(fromVersion, session.sessionId);
+    const toPv = this.orchestrator.getPlanVersion(toVersion, session.sessionId);
+    if (!fromPv || !toPv) {
+      vscode.window.showWarningMessage(
+        `Agent Fleet: Could not locate plan versions v${fromVersion} and v${toVersion}.`
+      );
+      return;
+    }
+
+    await fs.mkdir(path.dirname(fromPv.filePath), { recursive: true });
+    await Promise.all([
+      fs.writeFile(fromPv.filePath, fromPv.markdown, 'utf8'),
+      fs.writeFile(toPv.filePath, toPv.markdown, 'utf8'),
+    ]);
+
+    const fromUri = vscode.Uri.file(fromPv.filePath);
+    const toUri = vscode.Uri.file(toPv.filePath);
+    const title = `plan.md (v${fromVersion} ↔ v${toVersion} · ${session.title})`;
+    await vscode.commands.executeCommand('vscode.diff', fromUri, toUri, title);
   }
 
   async openEvalDocument(sessionId?: string, preview = false): Promise<void> {

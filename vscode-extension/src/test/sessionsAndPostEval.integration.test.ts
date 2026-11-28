@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FleetOrchestrator } from '../agents/fleetOrchestrator';
 import { runGit } from '../git/gitRunner';
 import { WorktreeManager } from '../git/worktreeManager';
-import { InMemoryMetadataStore, SessionStore } from '../sessions/sessionStore';
+import {
+  InMemoryMetadataStore,
+  SESSIONS_METADATA_KEY,
+  SessionStore,
+} from '../sessions/sessionStore';
 import type { FleetSettings, LmClient, LmRequestOptions, LmResponse } from '../types';
 
 async function initTempGitRepo(dir: string): Promise<void> {
@@ -327,6 +331,107 @@ describe('Multi-session persistence, per-session worktree changes/discard, and p
     expect(replannedState.phase).toBe('plan_ready');
     expect(replannedState.plan?.summary).toBe('Calc with add and sub');
 
+    // Verify full plan version history across initial -> manual -> refine -> replan, plus idempotent save & version restore
+    const sessionBeforeRestore = orch.getActiveSession()!;
+    expect(sessionBeforeRestore.currentPlanVersion).toBe(3);
+    expect(sessionBeforeRestore.planVersions.map((v) => ({ v: v.version, s: v.source }))).toEqual([
+      { v: 1, s: 'initial' },
+      { v: 2, s: 'manual' },
+      { v: 3, s: 'replan' },
+    ]);
+    // v1 ran in Run #1 Iter 1; v2 ran in Run #2 Iter 1 AND Run #3 Iter 1 (refineSessionAfterEval)
+    expect(sessionBeforeRestore.planVersions[0].iterationsUsed).toEqual([
+      { runNumber: 1, iteration: 1 },
+    ]);
+    expect(sessionBeforeRestore.planVersions[1].iterationsUsed).toEqual([
+      { runNumber: 2, iteration: 1 },
+      { runNumber: 3, iteration: 1 },
+    ]);
+    expect(sessionBeforeRestore.planVersions[2].iterationsUsed).toEqual([]);
+
+    // Re-saving unchanged plan.md must be idempotent (no spurious v4 bump)
+    await orch.updateSessionPlanFromMarkdown({
+      planMarkdown: orch.getActiveSession()!.planMarkdown,
+    });
+    expect(orch.getActiveSession()!.currentPlanVersion).toBe(3);
+
+    // Restoring v1 creates v4 (source: 'restored') and updates plan.md on disk
+    const restoredPlan = await orch.restoreSessionPlanVersion({ version: 1 });
+    expect(restoredPlan.summary).toBe('Initial calc plan');
+    const sessionAfterRestore = orch.getActiveSession()!;
+    expect(sessionAfterRestore.currentPlanVersion).toBe(4);
+    expect(sessionAfterRestore.planVersions[3].source).toBe('restored');
+    expect(sessionAfterRestore.planVersions[3].reason).toContain('Restored from Plan v1');
+    expect(await fs.readFile(sessionAfterRestore.planFilePath!, 'utf8')).toContain(
+      'Initial calc plan'
+    );
+
     await orch.discardActiveStaging();
+  });
+
+  it('migrates legacy sessions without planVersions on SessionStore.initialize and restores plan-v1.md on disk', async () => {
+    const metadata = new InMemoryMetadataStore();
+    const store = new SessionStore(metadata, storageDir);
+    const created = await store.createSession({ title: 'Legacy Session', workspaceRoot: repoDir });
+
+    // Simulate a legacy persisted session object from before planVersioning was introduced
+    const legacyPlan = {
+      summary: 'Legacy single-worker plan',
+      testCommand: '',
+      acceptanceCriteria: ['Works'],
+      subtasks: [
+        {
+          id: 'legacy-worker',
+          role: 'Impl',
+          ownedPaths: ['legacy.mjs'],
+          instructions: 'Write legacy.mjs',
+        },
+      ],
+    };
+    const rawSaved = metadata.get<Record<string, unknown>[]>(SESSIONS_METADATA_KEY, []) ?? [];
+    const legacyEntry = {
+      ...rawSaved[0],
+      planVersions: undefined,
+      currentPlanVersion: undefined,
+      planMarkdown: '',
+      evalReports: [
+        {
+          id: 'ev-legacy',
+          runNumber: 1,
+          iteration: 1,
+          timestamp: '2026-11-28T10:00:00.000Z',
+          gateSucceeded: true,
+          gateSummary: 'Passed',
+          failureLog: '',
+          verdict: {
+            approved: true,
+            score: 1,
+            summary: 'OK',
+            issues: [],
+            feedbackByWorker: {},
+          },
+          changedFiles: [],
+          inputTokens: 10,
+          outputTokens: 10,
+        },
+      ],
+      runState: {
+        ...(created.runState as unknown as Record<string, unknown>),
+        plan: legacyPlan,
+      },
+    };
+    await metadata.update(SESSIONS_METADATA_KEY, [legacyEntry]);
+
+    const reloadedStore = new SessionStore(metadata, storageDir);
+    await reloadedStore.initialize(repoDir);
+    const migrated = reloadedStore.getSession(created.sessionId)!;
+
+    expect(migrated.currentPlanVersion).toBe(1);
+    expect(migrated.planVersions).toHaveLength(1);
+    expect(migrated.planVersions[0].source).toBe('initial');
+    expect(migrated.planVersions[0].iterationsUsed).toEqual([{ runNumber: 1, iteration: 1 }]);
+    expect(await fs.readFile(migrated.planVersions[0].filePath, 'utf8')).toContain(
+      'Legacy single-worker plan'
+    );
   });
 });

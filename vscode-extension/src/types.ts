@@ -37,6 +37,39 @@ export interface ExecutionPlan {
   subtasks: Subtask[];
 }
 
+export type PlanVersionSource =
+  | 'initial'
+  | 'iteration_refinement'
+  | 'replan'
+  | 'manual'
+  | 'restored';
+
+export interface PlanIterationRef {
+  runNumber: number;
+  iteration: number;
+}
+
+export interface PlanVersionRecord {
+  /** Monotonically increasing 1-based version number within the session. */
+  version: number;
+  timestamp: string;
+  source: PlanVersionSource;
+  /** Optional human-readable description of why this plan version was created. */
+  reason?: string;
+  /** Run number this version was created for (when created during/before a run). */
+  runNumber?: number;
+  /** Iteration number this version was created for (e.g. 2 when refined before Iteration 2). */
+  iteration?: number;
+  /** All (runNumber, iteration) executions that ran using this plan version. */
+  iterationsUsed: PlanIterationRef[];
+  plan: ExecutionPlan;
+  markdown: string;
+  filePath: string;
+  plannerModelId?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
 export interface WorkerRunReport {
   workerId: string;
   role: string;
@@ -102,6 +135,7 @@ export interface EvalVerdict {
 
 export interface RoundRecord {
   iteration: number;
+  planVersion?: number;
   gateSucceeded: boolean;
   gateSummary: string;
   evalApproved: boolean;
@@ -149,6 +183,7 @@ export interface EvalReportRecord {
   id: string;
   runNumber: number;
   iteration: number;
+  planVersion?: number;
   timestamp: string;
   gateSucceeded: boolean;
   gateSummary: string;
@@ -169,6 +204,8 @@ export interface FleetSession {
   runCount: number;
   changesStatus: SessionChangesStatus;
   worktree: PersistedWorktreeInfo | null;
+  currentPlanVersion: number;
+  planVersions: PlanVersionRecord[];
   planMarkdown: string;
   planFilePath: string | null;
   evalMarkdown: string;
@@ -187,6 +224,8 @@ export interface FleetSessionSummary {
   changedFilesCount: number;
   changesStatus: SessionChangesStatus;
   hasPlan: boolean;
+  currentPlanVersion: number;
+  planVersionCount: number;
   evalCount: number;
   lastScore: number | null;
   lastApproved: boolean | null;

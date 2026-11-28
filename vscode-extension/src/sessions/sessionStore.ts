@@ -9,12 +9,27 @@ import {
   type FleetPhase,
   type FleetSession,
   type FleetSessionSummary,
+  type PlanVersionRecord,
+  type PlanVersionSource,
 } from '../types';
 import {
+  parsePlanFromMarkdown,
   serializeEvalReportsToMarkdown,
+  serializePlanHistoryToMarkdown,
   serializePlanToMarkdown,
   serializeSingleEvalReportToMarkdown,
+  stampPlanVersionInMarkdown,
 } from './markdownArtifacts';
+
+export interface WritePlanVersionMeta {
+  source?: PlanVersionSource;
+  reason?: string;
+  runNumber?: number;
+  iteration?: number;
+  plannerModelId?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
 
 /**
  * Minimal persistence contract satisfied directly by `vscode.Memento` (`context.workspaceState`)
@@ -68,6 +83,10 @@ export function toSessionSummary(session: FleetSession): FleetSessionSummary {
     session.evalReports.length > 0
       ? session.evalReports[session.evalReports.length - 1]
       : null;
+  const planVersions = session.planVersions ?? [];
+  const currentPlanVersion =
+    session.currentPlanVersion ??
+    (planVersions.length > 0 ? planVersions[planVersions.length - 1].version : 0);
 
   return {
     sessionId: session.sessionId,
@@ -79,6 +98,8 @@ export function toSessionSummary(session: FleetSession): FleetSessionSummary {
     changedFilesCount: session.runState.changedFiles.length,
     changesStatus: session.changesStatus,
     hasPlan: Boolean(session.runState.plan || session.planMarkdown.trim()),
+    currentPlanVersion,
+    planVersionCount: planVersions.length,
     evalCount: session.evalReports.length,
     lastScore: latestEval ? latestEval.verdict.score : null,
     lastApproved: latestEval ? latestEval.verdict.approved : null,
@@ -118,6 +139,63 @@ export class SessionStore {
         continue;
       }
       const session: FleetSession = structuredClone(raw);
+      if (!Array.isArray(session.planVersions)) {
+        session.planVersions = [];
+      }
+      if (typeof session.currentPlanVersion !== 'number') {
+        session.currentPlanVersion = 0;
+      }
+
+      // Backfill v1 for pre-existing sessions loaded from older workspaceState schemas
+      if (
+        session.planVersions.length === 0 &&
+        (session.runState.plan || session.planMarkdown?.trim())
+      ) {
+        const sessionDir = this.getSessionArtifactDir(
+          session.workspaceRoot || workspaceRoot,
+          session.sessionId
+        );
+        let recoveredPlan = session.runState.plan;
+        if (!recoveredPlan && session.planMarkdown?.trim()) {
+          try {
+            recoveredPlan = parsePlanFromMarkdown(session.planMarkdown);
+            session.runState.plan = recoveredPlan;
+          } catch {
+            recoveredPlan = null;
+          }
+        }
+        if (recoveredPlan) {
+          const markdown =
+            session.planMarkdown?.trim()
+              ? session.planMarkdown
+              : serializePlanToMarkdown(recoveredPlan, {
+                  prompt: session.runState.prompt,
+                  sessionTitle: session.title,
+                  version: 1,
+                  source: 'initial',
+                });
+          const inferredIterations = (session.evalReports ?? []).map((er) => ({
+            runNumber: er.runNumber,
+            iteration: er.iteration,
+          }));
+          session.planVersions = [
+            {
+              version: 1,
+              timestamp: session.updatedAt || session.createdAt || new Date().toISOString(),
+              source: 'initial',
+              reason: 'Initial plan',
+              iterationsUsed: inferredIterations,
+              plan: structuredClone(recoveredPlan),
+              markdown,
+              filePath: path.join(sessionDir, 'plan-v1.md'),
+            },
+          ];
+          session.currentPlanVersion = 1;
+        }
+      } else if (session.planVersions.length > 0 && session.currentPlanVersion === 0) {
+        session.currentPlanVersion =
+          session.planVersions[session.planVersions.length - 1].version;
+      }
 
       // Recover any run that was interrupted mid-flight when VS Code closed/reloaded
       if (TRANSIENT_RUNNING_PHASES.has(session.runState.phase)) {
@@ -203,6 +281,17 @@ export class SessionStore {
     return found ? structuredClone(found) : null;
   }
 
+  listPlanVersions(sessionId: string): PlanVersionRecord[] {
+    const found = this.sessions.find((s) => s.sessionId === sessionId);
+    return found ? structuredClone(found.planVersions ?? []) : [];
+  }
+
+  getPlanVersion(sessionId: string, version: number): PlanVersionRecord | null {
+    const found = this.sessions.find((s) => s.sessionId === sessionId);
+    const pv = found?.planVersions?.find((v) => v.version === version);
+    return pv ? structuredClone(pv) : null;
+  }
+
   findSessionByPlanFilePath(filePath: string): FleetSession | null {
     const target = path.resolve(filePath);
     const found = this.sessions.find(
@@ -233,6 +322,8 @@ export class SessionStore {
       runCount: 0,
       changesStatus: 'none',
       worktree: null,
+      currentPlanVersion: 0,
+      planVersions: [],
       planMarkdown: '',
       planFilePath: path.join(sessionDir, 'plan.md'),
       evalMarkdown: '',
@@ -278,23 +369,134 @@ export class SessionStore {
   async writePlanArtifact(
     session: FleetSession,
     plan: ExecutionPlan,
-    explicitMarkdown?: string
+    explicitMarkdown?: string,
+    versionMeta?: WritePlanVersionMeta
   ): Promise<FleetSession> {
     const sessionDir = this.getSessionArtifactDir(session.workspaceRoot, session.sessionId);
     await fs.mkdir(sessionDir, { recursive: true });
-    const planPath = path.join(sessionDir, 'plan.md');
-    const markdown =
-      explicitMarkdown ??
-      serializePlanToMarkdown(plan, {
-        prompt: session.runState.prompt,
-        sessionTitle: session.title,
-      });
 
-    await fs.writeFile(planPath, markdown, 'utf8');
+    if (!Array.isArray(session.planVersions)) {
+      session.planVersions = [];
+    }
+    const prevVersion =
+      session.planVersions.length > 0
+        ? session.planVersions[session.planVersions.length - 1].version
+        : (session.currentPlanVersion || 0);
+    const nextVersion = prevVersion + 1;
+    const source: PlanVersionSource =
+      versionMeta?.source ?? (nextVersion === 1 ? 'initial' : 'replan');
+
+    const planPath = path.join(sessionDir, 'plan.md');
+    const versionFilePath = path.join(sessionDir, `plan-v${nextVersion}.md`);
+    const historyFilePath = path.join(sessionDir, 'plan-history.md');
+
+    const markdown = explicitMarkdown
+      ? stampPlanVersionInMarkdown(explicitMarkdown, {
+          version: nextVersion,
+          source,
+          reason: versionMeta?.reason,
+          runNumber: versionMeta?.runNumber,
+          iteration: versionMeta?.iteration,
+        })
+      : serializePlanToMarkdown(plan, {
+          prompt: session.runState.prompt,
+          sessionTitle: session.title,
+          version: nextVersion,
+          source,
+          reason: versionMeta?.reason,
+          runNumber: versionMeta?.runNumber,
+          iteration: versionMeta?.iteration,
+        });
+
+    const versionRecord: PlanVersionRecord = {
+      version: nextVersion,
+      timestamp: new Date().toISOString(),
+      source,
+      reason: versionMeta?.reason,
+      runNumber: versionMeta?.runNumber,
+      iteration: versionMeta?.iteration,
+      iterationsUsed: [],
+      plan: structuredClone(plan),
+      markdown,
+      filePath: versionFilePath,
+      plannerModelId: versionMeta?.plannerModelId,
+      inputTokens: versionMeta?.inputTokens,
+      outputTokens: versionMeta?.outputTokens,
+    };
+
+    session.planVersions = [...session.planVersions, versionRecord];
+    session.currentPlanVersion = nextVersion;
     session.runState.plan = structuredClone(plan);
     session.planMarkdown = markdown;
     session.planFilePath = planPath;
+
+    const historyMd = serializePlanHistoryToMarkdown({
+      sessionTitle: session.title,
+      prompt: session.runState.prompt,
+      versions: session.planVersions,
+      currentVersion: session.currentPlanVersion,
+    });
+
+    await Promise.all([
+      fs.writeFile(planPath, markdown, 'utf8'),
+      fs.writeFile(versionFilePath, markdown, 'utf8'),
+      fs.writeFile(historyFilePath, historyMd, 'utf8'),
+    ]);
+
     await this.saveSession(session);
+    return structuredClone(session);
+  }
+
+  async recordPlanIterationUsage(
+    session: FleetSession,
+    runNumber: number,
+    iteration: number,
+    version?: number
+  ): Promise<FleetSession> {
+    if (!Array.isArray(session.planVersions)) {
+      session.planVersions = [];
+    }
+    if (session.planVersions.length === 0 && session.runState.plan) {
+      session = await this.writePlanArtifact(
+        session,
+        session.runState.plan,
+        session.planMarkdown?.trim() ? session.planMarkdown : undefined,
+        {
+          source: 'initial',
+          runNumber,
+          iteration,
+          reason: `Initial plan for Run #${runNumber} · Iteration ${iteration}`,
+        }
+      );
+    }
+
+    const targetVer = version ?? session.currentPlanVersion;
+    const targetRecord =
+      session.planVersions.find((v) => v.version === targetVer) ??
+      session.planVersions[session.planVersions.length - 1];
+
+    if (!targetRecord) {
+      return structuredClone(session);
+    }
+
+    const alreadyRecorded = targetRecord.iterationsUsed.some(
+      (u) => u.runNumber === runNumber && u.iteration === iteration
+    );
+    if (!alreadyRecorded) {
+      targetRecord.iterationsUsed.push({ runNumber, iteration });
+      const sessionDir = this.getSessionArtifactDir(session.workspaceRoot, session.sessionId);
+      await fs.mkdir(sessionDir, { recursive: true });
+      const historyFilePath = path.join(sessionDir, 'plan-history.md');
+      const historyMd = serializePlanHistoryToMarkdown({
+        sessionTitle: session.title,
+        prompt: session.runState.prompt,
+        versions: session.planVersions,
+        currentVersion: session.currentPlanVersion,
+      });
+      await fs.writeFile(historyFilePath, historyMd, 'utf8').catch(() => undefined);
+      await this.saveSession(session);
+    }
+
     return structuredClone(session);
   }
 
@@ -317,6 +519,7 @@ export class SessionStore {
       prompt: session.runState.prompt,
       reports: session.evalReports,
       plan: session.runState.plan,
+      currentPlanVersion: session.currentPlanVersion,
     });
     const singleMd = serializeSingleEvalReportToMarkdown(report);
 
@@ -362,6 +565,7 @@ export class SessionStore {
           ? serializePlanToMarkdown(session.runState.plan, {
               prompt: session.runState.prompt,
               sessionTitle: session.title,
+              version: session.currentPlanVersion || undefined,
             })
           : '');
       if (content) {
@@ -369,6 +573,24 @@ export class SessionStore {
         session.planFilePath = planPath;
         session.planMarkdown = content;
       }
+    }
+
+    if (Array.isArray(session.planVersions) && session.planVersions.length > 0) {
+      for (const pv of session.planVersions) {
+        const versionPath = path.join(sessionDir, `plan-v${pv.version}.md`);
+        pv.filePath = versionPath;
+        if (pv.markdown) {
+          await fs.writeFile(versionPath, pv.markdown, 'utf8');
+        }
+      }
+      const historyFilePath = path.join(sessionDir, 'plan-history.md');
+      const historyMd = serializePlanHistoryToMarkdown({
+        sessionTitle: session.title,
+        prompt: session.runState.prompt,
+        versions: session.planVersions,
+        currentVersion: session.currentPlanVersion,
+      });
+      await fs.writeFile(historyFilePath, historyMd, 'utf8');
     }
 
     if (session.evalMarkdown || session.evalReports.length > 0) {
@@ -380,6 +602,7 @@ export class SessionStore {
           prompt: session.runState.prompt,
           reports: session.evalReports,
           plan: session.runState.plan,
+          currentPlanVersion: session.currentPlanVersion,
         });
       if (content) {
         await fs.writeFile(evalPath, content, 'utf8');
@@ -392,6 +615,9 @@ export class SessionStore {
   private sanitizeForMetadata(session: FleetSession): FleetSession {
     const compact = structuredClone(session);
     compact.runState.logs = compact.runState.logs.slice(-120);
+    if (Array.isArray(compact.planVersions) && compact.planVersions.length > 50) {
+      compact.planVersions = compact.planVersions.slice(-50);
+    }
     if (compact.runState.lastGateResult?.stagedDiff) {
       // Full diff lives in the session's Git staging branch; cap metadata preview to keep Memento fast
       compact.runState.lastGateResult.stagedDiff =

@@ -263,6 +263,17 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     expect(state.lastVerdict?.workerVerdicts?.find((v) => v.workerId === 'worker-test')?.carriedForward).toBe(true);
     expect(state.changedFiles.map((f) => f.path).sort()).toEqual(['math.mjs', 'test_math.mjs']);
 
+    // Verify plan v1 was recorded once and tracked across both Iteration 1 and Iteration 2 when needsReplan=false
+    const activeSessionNoReplan = orchestrator.getActiveSession()!;
+    expect(activeSessionNoReplan.currentPlanVersion).toBe(1);
+    expect(activeSessionNoReplan.planVersions).toHaveLength(1);
+    expect(activeSessionNoReplan.planVersions[0].source).toBe('initial');
+    expect(activeSessionNoReplan.planVersions[0].iterationsUsed).toEqual([
+      { runNumber: 1, iteration: 1 },
+      { runNumber: 1, iteration: 2 },
+    ]);
+    expect(activeSessionNoReplan.evalReports.map((r) => r.planVersion)).toEqual([1, 1]);
+
     // Verify unified worktree produced clean linear commit history (zero merge commits!)
     const wtInfo = orchestrator.getSessionWorktreeInfo()!;
     const mergeCommits = await runGit(wtInfo.stagingWorktreePath, [
@@ -404,6 +415,33 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     expect(plannerCalls).toBe(2); // Initial plan + mid-loop replan triggered by needsReplan: true
     expect(sawEvalReportInPlannerRefine).toBe(true);
     expect(state.phase).toBe('awaiting_review');
+
+    // Verify per-iteration plan versioning captured both v1 (Iter 1) and v2 (Iter 2) on disk & metadata
+    const sessionAfterRefine = orchestrator.getActiveSession()!;
+    expect(sessionAfterRefine.currentPlanVersion).toBe(2);
+    expect(sessionAfterRefine.planVersions).toHaveLength(2);
+    expect(sessionAfterRefine.planVersions[0].version).toBe(1);
+    expect(sessionAfterRefine.planVersions[0].source).toBe('initial');
+    expect(sessionAfterRefine.planVersions[0].iterationsUsed).toEqual([
+      { runNumber: 1, iteration: 1 },
+    ]);
+    expect(sessionAfterRefine.planVersions[1].version).toBe(2);
+    expect(sessionAfterRefine.planVersions[1].source).toBe('iteration_refinement');
+    expect(sessionAfterRefine.planVersions[1].runNumber).toBe(1);
+    expect(sessionAfterRefine.planVersions[1].iteration).toBe(2);
+    expect(sessionAfterRefine.planVersions[1].iterationsUsed).toEqual([
+      { runNumber: 1, iteration: 2 },
+    ]);
+    expect(sessionAfterRefine.evalReports.map((r) => r.planVersion)).toEqual([1, 2]);
+    expect(state.roundHistory.map((r) => r.planVersion)).toEqual([1, 2]);
+
+    const v1Disk = await fs.readFile(sessionAfterRefine.planVersions[0].filePath, 'utf8');
+    const v2Disk = await fs.readFile(sessionAfterRefine.planVersions[1].filePath, 'utf8');
+    const activePlanDisk = await fs.readFile(sessionAfterRefine.planFilePath!, 'utf8');
+    expect(v1Disk).toContain('Export start()');
+    expect(v2Disk).toContain('Export run() as required by contract');
+    expect(activePlanDisk).toBe(v2Disk);
+
     await orchestrator.discardActiveStaging();
   });
 

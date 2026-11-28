@@ -7,6 +7,8 @@ import type {
   FleetSettings,
   ModelDescriptor,
   ModelRole,
+  PlanVersionRecord,
+  PlanVersionSource,
 } from '../src/types';
 
 declare function acquireVsCodeApi(): {
@@ -33,6 +35,7 @@ interface WebviewState {
   isEditingPlan: boolean;
   draftPlanMarkdown: string;
   planSaveError: string | null;
+  selectedPlanVersion: number | null;
   postEvalMode: PostEvalMode;
   replanGuidance: string;
   refineFeedback: string;
@@ -52,6 +55,7 @@ const uiState: WebviewState = {
   isEditingPlan: false,
   draftPlanMarkdown: '',
   planSaveError: null,
+  selectedPlanVersion: null,
   postEvalMode: 'none',
   replanGuidance: '',
   refineFeedback: '',
@@ -397,7 +401,18 @@ function renderPipelineTab(session: FleetSession | null, active: boolean): strin
   const plannerDetailHtml = r?.plan
     ? `
       <div class="stage-detail">
-        <div>${escapeHtml(r.plan.summary)}</div>
+        <div class="row wrap" style="justify-content: space-between;">
+          <span>${escapeHtml(r.plan.summary)}</span>
+          ${
+            session?.currentPlanVersion
+              ? `<span class="badge deterministic">v${session.currentPlanVersion}${
+                  (session.planVersions?.length ?? 0) > 1
+                    ? ` · ${session.planVersions.length} vers`
+                    : ''
+                }</span>`
+              : ''
+          }
+        </div>
         <div class="row" style="justify-content: space-between; margin-top:4px;">
           <span>Test cmd: <code>${escapeHtml(r.plan.testCommand || 'None (merge & diff review)')}</code></span>
           <button id="btn-stage-open-plan" class="link-btn">View / Edit plan.md →</button>
@@ -622,9 +637,46 @@ function renderPipelineTab(session: FleetSession | null, active: boolean): strin
   `;
 }
 
+function planSourceBadge(source: PlanVersionSource): { label: string; cls: string } {
+  switch (source) {
+    case 'initial':
+      return { label: 'Initial', cls: 'high' };
+    case 'iteration_refinement':
+      return { label: 'Iter Refinement', cls: 'warn' };
+    case 'replan':
+      return { label: 'Re-plan', cls: 'high' };
+    case 'manual':
+      return { label: 'Manual Edit', cls: 'low' };
+    case 'restored':
+      return { label: 'Restored', cls: 'deterministic' };
+  }
+}
+
+function getSelectedOrLatestPlanVersion(session: FleetSession | null): PlanVersionRecord | null {
+  const versions = session?.planVersions ?? [];
+  if (versions.length === 0) {
+    return null;
+  }
+  const latestVer = session?.currentPlanVersion ?? versions[versions.length - 1].version;
+  if (uiState.selectedPlanVersion !== null) {
+    const found = versions.find((v) => v.version === uiState.selectedPlanVersion);
+    if (found) {
+      return found;
+    }
+  }
+  return versions.find((v) => v.version === latestVer) ?? versions[versions.length - 1];
+}
+
 function renderPlanTab(session: FleetSession | null, active: boolean): string {
-  const plan = session?.runState.plan ?? null;
-  const md = session?.planMarkdown ?? '';
+  const versions = session?.planVersions ?? [];
+  const latestVersionNum =
+    session?.currentPlanVersion ??
+    (versions.length > 0 ? versions[versions.length - 1].version : 0);
+  const viewedRecord = getSelectedOrLatestPlanVersion(session);
+  const isHistorical = Boolean(viewedRecord && viewedRecord.version !== latestVersionNum);
+
+  const plan = viewedRecord?.plan ?? session?.runState.plan ?? null;
+  const md = viewedRecord?.markdown ?? session?.planMarkdown ?? '';
 
   if (uiState.isEditingPlan) {
     return `
@@ -634,7 +686,7 @@ function renderPlanTab(session: FleetSession | null, active: boolean): string {
           <button id="btn-open-plan-editor" class="icon-btn" title="Open plan.md in VS Code Editor">Open in Editor</button>
         </div>
         <div class="muted">
-          Keep subtasks under <code>## Subtasks</code> with <code>### worker-id: Role</code> and non-overlapping <code>- **Owned Paths**: \`path\`</code>.
+          Saving creates a new plan version (<code>v${latestVersionNum + 1}</code>). Keep subtasks under <code>## Subtasks</code> with <code>### worker-id: Role</code> and non-overlapping <code>- **Owned Paths**: \`path\`</code>.
         </div>
         ${
           uiState.planSaveError
@@ -672,24 +724,118 @@ function renderPlanTab(session: FleetSession | null, active: boolean): string {
           <span class="badge low">Worker</span>
         </div>
         <div class="muted">Owned Paths: ${st.ownedPaths.map((p) => `<code>${escapeHtml(p)}</code>`).join(', ')}</div>
+        ${st.testCommand ? `<div class="muted">Scoped Test: <code>${escapeHtml(st.testCommand)}</code></div>` : ''}
         <div class="subtask-instructions">${escapeHtml(st.instructions)}</div>
       </div>`
     )
     .join('');
 
+  let versionBarHtml = '';
+  if (viewedRecord && versions.length > 0) {
+    const srcBadge = planSourceBadge(viewedRecord.source);
+    const viewedIdx = versions.findIndex((v) => v.version === viewedRecord.version);
+    const prevRecord = viewedIdx > 0 ? versions[viewedIdx - 1] : null;
+
+    const versionOptionsHtml = [...versions]
+      .reverse()
+      .map((v) => {
+        const sel = v.version === viewedRecord.version ? 'selected' : '';
+        const activeTag = v.version === latestVersionNum ? ' · Active' : '';
+        const srcTag = planSourceBadge(v.source).label;
+        const iterTag =
+          v.iterationsUsed.length > 0
+            ? ` · ${v.iterationsUsed.map((it) => `R${it.runNumber}:I${it.iteration}`).join(', ')}`
+            : v.iteration !== undefined
+              ? ` · Iter ${v.iteration}`
+              : '';
+        return `<option value="${v.version}" ${sel}>v${v.version}${activeTag} (${escapeHtml(srcTag)}${escapeHtml(iterTag)})</option>`;
+      })
+      .join('');
+
+    const iterationsHtml =
+      viewedRecord.iterationsUsed.length > 0
+        ? viewedRecord.iterationsUsed
+            .map(
+              (it) =>
+                `<span class="iter-chip">Run #${it.runNumber} · Iter ${it.iteration}</span>`
+            )
+            .join(' ')
+        : '<span class="muted">Not executed yet</span>';
+
+    versionBarHtml = `
+      <div class="version-bar ${isHistorical ? 'historical' : ''}">
+        <div class="row wrap" style="justify-content: space-between;">
+          <div class="row wrap" style="gap: 5px;">
+            <strong>Plan Versions (${versions.length})</strong>
+            <span class="badge ${isHistorical ? 'warn' : 'ok'}">${
+              isHistorical ? `Viewing v${viewedRecord.version} (Historical)` : `v${viewedRecord.version} · Active`
+            }</span>
+            <span class="badge ${srcBadge.cls}">${escapeHtml(srcBadge.label)}</span>
+          </div>
+          ${
+            versions.length > 1
+              ? '<button id="btn-open-plan-history" class="icon-btn" title="Open full Plan Version History (plan-history.md)">History MD</button>'
+              : ''
+          }
+        </div>
+        <div class="row wrap">
+          <select id="sel-plan-version" style="flex: 1; min-width: 160px;" title="Inspect plan version from any iteration">${versionOptionsHtml}</select>
+          ${
+            prevRecord
+              ? `<button class="icon-btn" data-plan-diff-from="${prevRecord.version}" data-plan-diff-to="${viewedRecord.version}" title="Compare v${prevRecord.version} vs v${viewedRecord.version} in VS Code Diff Editor">Diff v${prevRecord.version}↔v${viewedRecord.version}</button>`
+              : ''
+          }
+          ${
+            isHistorical && (!prevRecord || latestVersionNum !== viewedRecord.version)
+              ? `<button class="icon-btn" data-plan-diff-from="${viewedRecord.version}" data-plan-diff-to="${latestVersionNum}" title="Compare v${viewedRecord.version} against Active v${latestVersionNum}">Diff ↔ Active (v${latestVersionNum})</button>`
+              : ''
+          }
+        </div>
+        ${
+          viewedRecord.reason
+            ? `<div class="muted">${escapeHtml(viewedRecord.reason)} · ${escapeHtml(viewedRecord.timestamp.slice(0, 19).replace('T', ' '))}</div>`
+            : `<div class="muted">${escapeHtml(viewedRecord.timestamp.slice(0, 19).replace('T', ' '))}</div>`
+        }
+        <div class="row wrap" style="gap: 4px;">
+          <span class="muted">Iterations:</span>
+          ${iterationsHtml}
+        </div>
+        ${
+          isHistorical
+            ? `<div class="row wrap" style="margin-top: 2px;">
+                <button id="btn-restore-plan-version" class="sm" data-restore-version="${viewedRecord.version}" ${active ? 'disabled' : ''}>Restore v${viewedRecord.version} as Active Plan</button>
+                <button id="btn-return-latest-plan" class="secondary sm">Back to Active (v${latestVersionNum})</button>
+              </div>`
+            : ''
+        }
+      </div>`;
+  }
+
   return `
     <div class="card">
       <div class="card-header">
-        <h3>Session Plan (plan.md)</h3>
+        <h3>Session Plan (${isHistorical && viewedRecord ? `plan-v${viewedRecord.version}.md` : 'plan.md'})</h3>
         <div class="row wrap">
-          <button id="btn-open-plan-editor" class="icon-btn" title="Open plan.md in VS Code Editor (auto-syncs on save)">Open File</button>
+          <button id="btn-open-plan-editor" class="icon-btn" title="${
+            isHistorical && viewedRecord
+              ? `Open plan-v${viewedRecord.version}.md snapshot in VS Code Editor`
+              : 'Open plan.md in VS Code Editor (auto-syncs on save)'
+          }">Open File</button>
           <button id="btn-preview-plan-md" class="icon-btn" title="Open Markdown Preview">Preview MD</button>
         </div>
       </div>
 
+      ${versionBarHtml}
+
       <div class="row wrap">
-        <button id="btn-edit-plan-inline" class="sm" ${active ? 'disabled' : ''}>Edit Plan Inline</button>
-        <button id="btn-exec-plan" class="secondary sm" ${active ? 'disabled' : ''}>Execute Plan</button>
+        <button id="btn-edit-plan-inline" class="sm" ${active ? 'disabled' : ''}>${
+          isHistorical && viewedRecord ? `Fork & Edit v${viewedRecord.version} Inline` : 'Edit Plan Inline'
+        }</button>
+        <button id="btn-exec-plan" class="secondary sm" ${active || isHistorical ? 'disabled' : ''} title="${
+          isHistorical
+            ? 'Restore this version as active first before executing'
+            : 'Execute the active plan.md'
+        }">Execute Plan</button>
         <button id="btn-plan-tab-replan" class="secondary sm" ${active ? 'disabled' : ''}>Re-run Planner</button>
       </div>
 
@@ -728,7 +874,7 @@ function renderPlanTab(session: FleetSession | null, active: boolean): string {
       ${
         md.trim()
           ? `<details>
-              <summary>Raw plan.md Markdown</summary>
+              <summary>Raw ${isHistorical && viewedRecord ? `plan-v${viewedRecord.version}.md` : 'plan.md'} Markdown</summary>
               <div class="code-box" style="max-height:240px;margin-top:5px;">${escapeHtml(md)}</div>
             </details>`
           : ''
@@ -744,7 +890,14 @@ function renderSingleEvalCard(rec: EvalReportRecord): string {
   return `
     <div class="eval-card ${approved ? 'approved' : 'rejected'}">
       <div class="row wrap" style="justify-content: space-between;">
-        <strong>Run #${rec.runNumber} · Iter ${rec.iteration}</strong>
+        <div class="row wrap" style="gap: 5px;">
+          <strong>Run #${rec.runNumber} · Iter ${rec.iteration}</strong>
+          ${
+            rec.planVersion
+              ? `<button class="icon-btn" data-jump-plan-version="${rec.planVersion}" title="Inspect Plan v${rec.planVersion} used in this iteration">Plan v${rec.planVersion}</button>`
+              : ''
+          }
+        </div>
         <div class="row" style="gap:4px;">
           <span class="badge ${rec.gateSucceeded ? 'ok' : 'err'}">Gate ${rec.gateSucceeded ? 'PASS' : 'FAIL'}</span>
           <span class="badge ${approved ? 'ok' : 'warn'}">${approved ? 'APPROVED' : 'REJECTED'} · ${rec.verdict.score.toFixed(2)}</span>
@@ -897,7 +1050,10 @@ function render(): void {
 
   const evalCount = session?.evalReports.length ?? 0;
   const changesCount = session?.runState.changedFiles.length ?? 0;
-  const hasPlanMark = session?.runState.plan ? ' ✓' : '';
+  const planTabLabel =
+    session?.currentPlanVersion && session.currentPlanVersion > 0
+      ? `Plan (v${session.currentPlanVersion})`
+      : `Plan.md${session?.runState.plan ? ' ✓' : ''}`;
 
   let tabBodyHtml = '';
   switch (uiState.activeTab) {
@@ -941,7 +1097,7 @@ function render(): void {
 
     <div class="tabs">
       <button class="tab-btn ${uiState.activeTab === 'pipeline' ? 'active' : ''}" data-tab="pipeline">Pipeline</button>
-      <button class="tab-btn ${uiState.activeTab === 'plan' ? 'active' : ''}" data-tab="plan">Plan.md${hasPlanMark}</button>
+      <button class="tab-btn ${uiState.activeTab === 'plan' ? 'active' : ''}" data-tab="plan">${escapeHtml(planTabLabel)}</button>
       <button class="tab-btn ${uiState.activeTab === 'eval' ? 'active' : ''}" data-tab="eval">Eval (${evalCount})</button>
       <button class="tab-btn ${uiState.activeTab === 'changes' ? 'active' : ''}" data-tab="changes">Changes (${changesCount})</button>
     </div>
@@ -963,8 +1119,11 @@ function render(): void {
 }
 
 function openInlinePlanEditor(): void {
-  const md = uiState.activeSession?.planMarkdown?.trim();
-  uiState.draftPlanMarkdown = md ? uiState.activeSession!.planMarkdown : DEFAULT_PLAN_TEMPLATE;
+  const viewed = getSelectedOrLatestPlanVersion(uiState.activeSession);
+  const md = viewed?.markdown?.trim() || uiState.activeSession?.planMarkdown?.trim();
+  uiState.draftPlanMarkdown = md
+    ? (viewed?.markdown ?? uiState.activeSession!.planMarkdown)
+    : DEFAULT_PLAN_TEMPLATE;
   uiState.planSaveError = null;
   uiState.isEditingPlan = true;
   uiState.activeTab = 'plan';
@@ -1212,12 +1371,79 @@ function bindEvents(): void {
     });
   });
 
-  // Open .md files in VS Code
+  // Open .md files & plan version controls in VS Code
+  const selPlanVer = document.getElementById('sel-plan-version') as HTMLSelectElement | null;
+  selPlanVer?.addEventListener('change', () => {
+    const pickedVer = Number(selPlanVer.value);
+    const latest = uiState.activeSession?.currentPlanVersion ?? 0;
+    uiState.selectedPlanVersion =
+      Number.isFinite(pickedVer) && pickedVer !== latest ? pickedVer : null;
+    render();
+  });
+
+  document.getElementById('btn-return-latest-plan')?.addEventListener('click', () => {
+    uiState.selectedPlanVersion = null;
+    render();
+  });
+
+  const btnRestorePlan = document.getElementById('btn-restore-plan-version');
+  btnRestorePlan?.addEventListener('click', () => {
+    const ver = Number(btnRestorePlan.getAttribute('data-restore-version'));
+    if (Number.isFinite(ver) && ver > 0) {
+      uiState.selectedPlanVersion = null;
+      vscode.postMessage({ type: 'restorePlanVersion', sessionId: activeSessionId, version: ver });
+    }
+  });
+
+  document.getElementById('btn-open-plan-history')?.addEventListener('click', () => {
+    vscode.postMessage({ type: 'openPlanHistoryDoc', sessionId: activeSessionId, preview: true });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-plan-diff-from]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const fromVersion = Number(el.getAttribute('data-plan-diff-from'));
+      const toVersion = Number(el.getAttribute('data-plan-diff-to'));
+      if (Number.isFinite(fromVersion) && Number.isFinite(toVersion)) {
+        vscode.postMessage({
+          type: 'openPlanVersionDiff',
+          sessionId: activeSessionId,
+          fromVersion,
+          toVersion,
+        });
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-jump-plan-version]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const ver = Number(el.getAttribute('data-jump-plan-version'));
+      const latest = uiState.activeSession?.currentPlanVersion ?? 0;
+      if (Number.isFinite(ver) && ver > 0) {
+        uiState.selectedPlanVersion = ver !== latest ? ver : null;
+        uiState.activeTab = 'plan';
+        render();
+      }
+    });
+  });
+
+  const viewedPlanRecord = getSelectedOrLatestPlanVersion(uiState.activeSession);
+  const openVersionParam = uiState.isEditingPlan ? undefined : viewedPlanRecord?.version;
+
   document.getElementById('btn-open-plan-editor')?.addEventListener('click', () => {
-    vscode.postMessage({ type: 'openPlanDoc', sessionId: activeSessionId, preview: false });
+    vscode.postMessage({
+      type: 'openPlanDoc',
+      sessionId: activeSessionId,
+      preview: false,
+      version: openVersionParam,
+    });
   });
   document.getElementById('btn-preview-plan-md')?.addEventListener('click', () => {
-    vscode.postMessage({ type: 'openPlanDoc', sessionId: activeSessionId, preview: true });
+    vscode.postMessage({
+      type: 'openPlanDoc',
+      sessionId: activeSessionId,
+      preview: true,
+      version: openVersionParam,
+    });
   });
   document.getElementById('btn-open-eval-editor')?.addEventListener('click', () => {
     vscode.postMessage({ type: 'openEvalDoc', sessionId: activeSessionId, preview: false });
@@ -1291,6 +1517,7 @@ window.addEventListener('message', (event) => {
       uiState.draftPrompt = incomingSession?.runState.prompt ?? '';
       uiState.isEditingPlan = false;
       uiState.planSaveError = null;
+      uiState.selectedPlanVersion = null;
       uiState.postEvalMode = 'none';
     } else if (!uiState.draftPrompt && incomingSession?.runState.prompt) {
       uiState.draftPrompt = incomingSession.runState.prompt;
@@ -1300,9 +1527,10 @@ window.addEventListener('message', (event) => {
     return;
   }
 
-  if (msg?.type === 'planSaveSuccess') {
+  if (msg?.type === 'planSaveSuccess' || msg?.type === 'planVersionRestored') {
     uiState.isEditingPlan = false;
     uiState.planSaveError = null;
+    uiState.selectedPlanVersion = null;
     render();
     return;
   }

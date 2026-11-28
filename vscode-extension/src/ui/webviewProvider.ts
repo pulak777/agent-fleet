@@ -262,9 +262,46 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
           this.orchestrator.cancel(sessionId);
           break;
 
-        case 'openPlanDoc':
-          await this.diffReview.openPlanDocument(sessionId, Boolean(msg.preview));
+        case 'openPlanDoc': {
+          const version =
+            typeof msg.version === 'number' && Number.isFinite(msg.version)
+              ? msg.version
+              : undefined;
+          await this.diffReview.openPlanDocument(sessionId, Boolean(msg.preview), version);
           break;
+        }
+
+        case 'openPlanHistoryDoc':
+          await this.diffReview.openPlanHistoryDocument(sessionId, Boolean(msg.preview));
+          break;
+
+        case 'openPlanVersionDiff': {
+          const fromVersion = Number(msg.fromVersion);
+          const toVersion = Number(msg.toVersion);
+          if (Number.isFinite(fromVersion) && Number.isFinite(toVersion)) {
+            await this.diffReview.openPlanVersionDiff(fromVersion, toVersion, sessionId);
+          }
+          break;
+        }
+
+        case 'restorePlanVersion': {
+          const version = Number(msg.version);
+          if (!Number.isFinite(version) || version < 1) {
+            break;
+          }
+          try {
+            await this.orchestrator.restoreSessionPlanVersion({ sessionId, version });
+            await this.view?.webview.postMessage({ type: 'planVersionRestored' });
+            await this.postState();
+            vscode.window.showInformationMessage(
+              `Agent Fleet: Restored Plan v${version} as the active plan.md.`
+            );
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`Agent Fleet: Could not restore Plan v${version}: ${errMsg}`);
+          }
+          break;
+        }
 
         case 'openEvalDoc':
           await this.diffReview.openEvalDocument(sessionId, Boolean(msg.preview));
@@ -730,6 +767,28 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     .status-char.M { color: var(--warn); }
     .status-char.D { color: var(--err); }
 
+    .version-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      background: var(--surface);
+    }
+    .version-bar.historical {
+      border-left: 3px solid var(--warn);
+      background: rgba(245,158,11,0.07);
+    }
+    .iter-chip {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-family: var(--vscode-editor-font-family);
+      border: 1px solid var(--border);
+      background: rgba(128,128,128,0.08);
+    }
     .inline-drawer {
       border: 1px dashed var(--border);
       border-radius: 6px;

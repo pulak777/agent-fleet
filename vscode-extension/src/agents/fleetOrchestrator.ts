@@ -9,6 +9,7 @@ import {
 import {
   parsePlanFromMarkdown,
   serializeSingleEvalReportToMarkdown,
+  stripPlanVersionHeader,
 } from '../sessions/markdownArtifacts';
 import {
   deriveSessionTitle,
@@ -28,6 +29,7 @@ import {
   type ModelRole,
   type ModelTier,
   type PersistedWorktreeInfo,
+  type PlanVersionRecord,
   type SessionChangesStatus,
   type WorkerEvalVerdict,
 } from '../types';
@@ -122,6 +124,22 @@ export class FleetOrchestrator {
       return this.sessionStore.getSession(sessionId);
     }
     return this.sessionStore.getActiveSession();
+  }
+
+  listPlanVersions(sessionId?: string): PlanVersionRecord[] {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return [];
+    }
+    return this.sessionStore.listPlanVersions(session.sessionId);
+  }
+
+  getPlanVersion(version: number, sessionId?: string): PlanVersionRecord | null {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return null;
+    }
+    return this.sessionStore.getPlanVersion(session.sessionId, version);
   }
 
   getState(): FleetRunState {
@@ -382,12 +400,14 @@ export class FleetOrchestrator {
   }
 
   /**
-   * Manually updates and validates a session's `ExecutionPlan` from edited `plan.md` Markdown (or JSON).
+   * Manually updates and validates a session's `ExecutionPlan` from edited `plan.md` Markdown (or JSON),
+   * recording a new `manual` plan version when the plan content changes.
    */
   async updateSessionPlanFromMarkdown(options: {
     sessionId?: string;
     planMarkdown: string;
     maxWorkers?: number;
+    reason?: string;
   }): Promise<ExecutionPlan> {
     const session = this.getSession(options.sessionId);
     if (!session) {
@@ -404,10 +424,27 @@ export class FleetOrchestrator {
       options.maxWorkers ?? 8
     );
 
+    const hasExistingVersion = (session.planVersions?.length ?? 0) > 0;
+    const sameMarkdownBody =
+      hasExistingVersion &&
+      stripPlanVersionHeader(options.planMarkdown) ===
+        stripPlanVersionHeader(session.planMarkdown);
+    const sameParsedPlan =
+      hasExistingVersion &&
+      JSON.stringify(parsedPlan) === JSON.stringify(session.runState.plan);
+
+    if (sameMarkdownBody && sameParsedPlan) {
+      return parsedPlan;
+    }
+
     const updated = await this.sessionStore.writePlanArtifact(
       session,
       parsedPlan,
-      options.planMarkdown.endsWith('\n') ? options.planMarkdown : `${options.planMarkdown}\n`
+      options.planMarkdown.endsWith('\n') ? options.planMarkdown : `${options.planMarkdown}\n`,
+      {
+        source: 'manual',
+        reason: options.reason ?? 'Manual plan.md edit',
+      }
     );
 
     if (
@@ -422,9 +459,55 @@ export class FleetOrchestrator {
       updated,
       'Planner',
       'deterministic',
-      `Updated plan.md manually (${parsedPlan.subtasks.length} subtask(s): ${parsedPlan.subtasks.map((s) => s.id).join(', ')}).`
+      `Updated plan.md manually as v${updated.currentPlanVersion} (${parsedPlan.subtasks.length} subtask(s): ${parsedPlan.subtasks.map((s) => s.id).join(', ')}).`
     );
     return parsedPlan;
+  }
+
+  /**
+   * Restores a historical plan version as the session's active `plan.md` by appending a new `restored` head version.
+   */
+  async restoreSessionPlanVersion(options: {
+    sessionId?: string;
+    version: number;
+  }): Promise<ExecutionPlan> {
+    const session = this.getSession(options.sessionId);
+    if (!session) {
+      throw new Error('Session not found.');
+    }
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error('Cannot restore a plan version while the session pipeline is actively running.');
+    }
+
+    const target = this.sessionStore.getPlanVersion(session.sessionId, options.version);
+    if (!target) {
+      throw new Error(`Plan version v${options.version} not found.`);
+    }
+
+    if (target.version === session.currentPlanVersion) {
+      return structuredClone(target.plan);
+    }
+
+    const updated = await this.sessionStore.writePlanArtifact(session, target.plan, undefined, {
+      source: 'restored',
+      reason: `Restored from Plan v${target.version}`,
+    });
+
+    if (
+      updated.runState.phase === 'idle' ||
+      updated.runState.phase === 'error' ||
+      updated.runState.phase === 'cancelled'
+    ) {
+      updated.runState.phase = 'plan_ready';
+    }
+
+    await this.appendSessionLog(
+      updated,
+      'Planner',
+      'deterministic',
+      `Restored plan.md from v${target.version} as v${updated.currentPlanVersion} (${target.plan.subtasks.length} subtask(s)).`
+    );
+    return structuredClone(target.plan);
   }
 
   private async resolveTargetSession(
@@ -546,13 +629,24 @@ export class FleetOrchestrator {
         plannerResult.totalOutputTokens
       );
       const plan: ExecutionPlan = plannerResult.plan;
-      session = await this.sessionStore.writePlanArtifact(session, plan);
+      const nextRunNum = options.planOnly ? undefined : session.runCount + 1;
+      session = await this.sessionStore.writePlanArtifact(session, plan, undefined, {
+        source: 'initial',
+        runNumber: nextRunNum,
+        iteration: options.planOnly ? undefined : 1,
+        reason: options.planOnly
+          ? 'Initial plan (plan-only)'
+          : `Initial plan for Run #${nextRunNum} · Iteration 1`,
+        plannerModelId: plannerResult.response.modelName || plannerResult.response.modelId,
+        inputTokens: plannerResult.totalInputTokens,
+        outputTokens: plannerResult.totalOutputTokens,
+      });
 
       await this.appendSessionLog(
         session,
         'Planner',
         'high',
-        `Saved plan.md with ${plan.subtasks.length} disjoint worker(s): ${plan.subtasks.map((s) => `${s.id} (${s.role})`).join(', ')}.`
+        `Saved plan.md (v${session.currentPlanVersion}) with ${plan.subtasks.length} disjoint worker(s): ${plan.subtasks.map((s) => `${s.id} (${s.role})`).join(', ')}.`
       );
 
       if (options.planOnly) {
@@ -682,12 +776,31 @@ export class FleetOrchestrator {
         plannerResult.totalOutputTokens
       );
 
-      session = await this.sessionStore.writePlanArtifact(session, plannerResult.plan);
+      const guidancePreview = options.additionalGuidance?.trim()
+        ? options.additionalGuidance.trim().replace(/\s+/g, ' ').slice(0, 80)
+        : '';
+      const nextRunNum = options.autoExecute ? session.runCount + 1 : undefined;
+      session = await this.sessionStore.writePlanArtifact(
+        session,
+        plannerResult.plan,
+        undefined,
+        {
+          source: 'replan',
+          runNumber: nextRunNum,
+          iteration: options.autoExecute ? 1 : undefined,
+          reason: guidancePreview
+            ? `Re-planned with guidance: ${guidancePreview}`
+            : 'Re-planned session',
+          plannerModelId: plannerResult.response.modelName || plannerResult.response.modelId,
+          inputTokens: plannerResult.totalInputTokens,
+          outputTokens: plannerResult.totalOutputTokens,
+        }
+      );
       await this.appendSessionLog(
         session,
         'Planner',
         'high',
-        `Updated plan.md with ${plannerResult.plan.subtasks.length} disjoint worker(s).`
+        `Updated plan.md (v${session.currentPlanVersion}) with ${plannerResult.plan.subtasks.length} disjoint worker(s).`
       );
 
       if (options.autoExecute) {
@@ -915,6 +1028,13 @@ export class FleetOrchestrator {
 
       session.runState.iteration = iteration;
       session.runState.phase = 'workers_running';
+      session = await this.sessionStore.recordPlanIterationUsage(
+        session,
+        currentRunNumber,
+        iteration,
+        session.currentPlanVersion || undefined
+      );
+      const iterationPlanVersion = session.currentPlanVersion || 1;
       await this.sessionStore.saveSession(session);
       this.emit();
 
@@ -929,7 +1049,7 @@ export class FleetOrchestrator {
         session,
         'Fleet',
         'low',
-        `Run #${currentRunNumber} · Iteration ${iteration}/${maxRounds}: dispatching ${assignedSubtasks.length}/${activePlan.subtasks.length} assigned worker(s) (${assignedSubtasks.map((s) => `${s.id} [${s.role}]`).join(', ')})...`
+        `Run #${currentRunNumber} · Iteration ${iteration}/${maxRounds} (Plan v${iterationPlanVersion}): dispatching ${assignedSubtasks.length}/${activePlan.subtasks.length} assigned worker(s) (${assignedSubtasks.map((s) => `${s.id} [${s.role}]`).join(', ')})...`
       );
 
       const effectiveWorkerIter = mode === 'refine' && iteration === 1 ? 2 : iteration;
@@ -1039,6 +1159,7 @@ export class FleetOrchestrator {
         session.runState.lastVerdict = fastVerdict;
         session.runState.roundHistory.push({
           iteration,
+          planVersion: iterationPlanVersion,
           gateSucceeded: true,
           gateSummary: gateResult.summary,
           evalApproved: true,
@@ -1050,6 +1171,7 @@ export class FleetOrchestrator {
           id: crypto.randomBytes(4).toString('hex'),
           runNumber: currentRunNumber,
           iteration,
+          planVersion: iterationPlanVersion,
           timestamp: new Date().toISOString(),
           gateSucceeded: true,
           gateSummary: gateResult.summary,
@@ -1111,6 +1233,7 @@ export class FleetOrchestrator {
       session.runState.lastVerdict = evalResult.verdict;
       session.runState.roundHistory.push({
         iteration,
+        planVersion: iterationPlanVersion,
         gateSucceeded: gateResult.succeeded,
         gateSummary: gateResult.summary,
         evalApproved: evalResult.verdict.approved,
@@ -1134,6 +1257,7 @@ export class FleetOrchestrator {
         id: crypto.randomBytes(4).toString('hex'),
         runNumber: currentRunNumber,
         iteration,
+        planVersion: iterationPlanVersion,
         timestamp: new Date().toISOString(),
         gateSucceeded: gateResult.succeeded,
         gateSummary: gateResult.summary,
@@ -1230,7 +1354,7 @@ export class FleetOrchestrator {
           const refinePlannerPrompt = [
             session.runState.prompt,
             '',
-            '# Current Execution Plan (Per-Worker Evaluation Incomplete — Needs Selective Refinement)',
+            `# Current Execution Plan (v${iterationPlanVersion} — Per-Worker Evaluation Incomplete — Needs Selective Refinement)`,
             JSON.stringify(activePlan, null, 2),
             '',
             '# Latest Per-Worker Evaluation Report',
@@ -1282,7 +1406,21 @@ export class FleetOrchestrator {
           const prevSubtasksById = new Map(activePlan.subtasks.map((s) => [s.id, s]));
           const refinedPlan = refinedPlannerRes.plan;
           activePlan = refinedPlan;
-          session = await this.sessionStore.writePlanArtifact(session, refinedPlan);
+          session = await this.sessionStore.writePlanArtifact(
+            session,
+            refinedPlan,
+            undefined,
+            {
+              source: 'iteration_refinement',
+              runNumber: currentRunNumber,
+              iteration: iteration + 1,
+              reason: `Refined for Run #${currentRunNumber} · Iteration ${iteration + 1} (${replanReason})`,
+              plannerModelId:
+                refinedPlannerRes.response.modelName || refinedPlannerRes.response.modelId,
+              inputTokens: refinedPlannerRes.totalInputTokens,
+              outputTokens: refinedPlannerRes.totalOutputTokens,
+            }
+          );
 
           const sameWorkerSet =
             refinedPlan.subtasks.length === wtCtx.workers.length &&
@@ -1336,7 +1474,7 @@ export class FleetOrchestrator {
             session,
             'Planner',
             'high',
-            `Refined plan.md for Iteration ${iteration + 1} (${refinedPlan.subtasks.length} worker(s): ${refinedPlan.subtasks.map((s) => `${s.id} [${s.role}]`).join(', ')}).`
+            `Refined plan.md (v${session.currentPlanVersion}) for Iteration ${iteration + 1} (${refinedPlan.subtasks.length} worker(s): ${refinedPlan.subtasks.map((s) => `${s.id} [${s.role}]`).join(', ')}).`
           );
         } catch (refineErr) {
           if (abortController.signal.aborted) {

@@ -107,9 +107,12 @@ async function executeFleetTask(options: {
 
     if (finalState.plan) {
       const activeSession = orchestrator.getActiveSession();
+      const verTag = activeSession?.currentPlanVersion
+        ? ` · v${activeSession.currentPlanVersion}`
+        : '';
       sections.push(
         [
-          `### Execution Plan (${finalState.plan.subtasks.length} Parallel Workers)`,
+          `### Execution Plan (${finalState.plan.subtasks.length} Parallel Workers${verTag})`,
           activeSession ? `_Session_: **${activeSession.title}** (\`${activeSession.sessionId}\`)` : '',
           finalState.plan.summary,
           '',
