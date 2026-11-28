@@ -13,6 +13,7 @@ import {
   estimateToolSchemaTokens,
   getToolResultCharLimit,
   isRecoverableContextError,
+  planChatMessageLayout,
   shapeToolResultForContext,
   summarizeToolCallForLedger,
   type CompactableToolCall,
@@ -93,9 +94,8 @@ function toCancellationToken(signal?: AbortSignal): {
 
 /**
  * Reconstructs strictly protocol-compliant `vscode.LanguageModelChatMessage[]` from
- * compacted state:
- *   [User(basePrompt + workingMemory + optional finalNote),
- *    Assistant(toolCalls), User(toolResults), ...]
+ * compacted state while keeping `messages[0]` strictly immutable (`[SYSTEM INSTRUCTIONS] + [USER TASK]`)
+ * to preserve provider prompt prefix caching across rounds and compaction events.
  * Guarantees zero orphaned tool_call_ids, zero consecutive User messages, and zero dangling
  * tool_call history when `tools` is omitted on the final round.
  */
@@ -107,41 +107,45 @@ function buildChatMessages(params: {
   finalInstruction?: string;
 }): vscode.LanguageModelChatMessage[] {
   const { basePromptText, workingMemoryBlock, turns, rawCallParts, finalInstruction } = params;
+  const layout = planChatMessageLayout({
+    basePromptText,
+    workingMemoryBlock,
+    turns,
+    finalInstruction,
+  });
 
-  const userHeaderParts = [basePromptText];
-  if (workingMemoryBlock) {
-    userHeaderParts.push(workingMemoryBlock);
-  }
-  if (finalInstruction) {
-    userHeaderParts.push(finalInstruction);
-  }
-
-  const messages: vscode.LanguageModelChatMessage[] = [
-    vscode.LanguageModelChatMessage.User(userHeaderParts.join('\n\n')),
-  ];
-
-  for (const turn of turns) {
-    const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> =
-      [];
-    if (turn.assistantText) {
-      assistantParts.push(new vscode.LanguageModelTextPart(turn.assistantText));
-    }
-    const resultParts: vscode.LanguageModelToolResultPart[] = [];
-
-    for (const call of turn.toolCalls) {
-      const rawPart =
-        rawCallParts.get(call.callId) ??
-        new vscode.LanguageModelToolCallPart(call.callId, call.name, call.input);
-      assistantParts.push(rawPart);
-      resultParts.push(
-        new vscode.LanguageModelToolResultPart(call.callId, [
-          new vscode.LanguageModelTextPart(call.resultText),
-        ])
+  const messages: vscode.LanguageModelChatMessage[] = [];
+  for (const item of layout) {
+    if (!item.turn) {
+      const content = item.text ?? '';
+      messages.push(
+        item.role === 'user'
+          ? vscode.LanguageModelChatMessage.User(content)
+          : vscode.LanguageModelChatMessage.Assistant(content)
       );
+      continue;
     }
 
-    if (assistantParts.length > 0 && resultParts.length > 0) {
+    if (item.role === 'assistant') {
+      const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> =
+        [];
+      if (item.turn.assistantText) {
+        assistantParts.push(new vscode.LanguageModelTextPart(item.turn.assistantText));
+      }
+      for (const call of item.turn.toolCalls) {
+        const rawPart =
+          rawCallParts.get(call.callId) ??
+          new vscode.LanguageModelToolCallPart(call.callId, call.name, call.input);
+        assistantParts.push(rawPart);
+      }
       messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts));
+    } else {
+      const resultParts: vscode.LanguageModelToolResultPart[] = item.turn.toolCalls.map(
+        (call) =>
+          new vscode.LanguageModelToolResultPart(call.callId, [
+            new vscode.LanguageModelTextPart(call.resultText),
+          ])
+      );
       messages.push(vscode.LanguageModelChatMessage.User(resultParts));
     }
   }

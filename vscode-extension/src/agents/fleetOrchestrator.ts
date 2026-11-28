@@ -866,7 +866,7 @@ export class FleetOrchestrator {
         session,
         'Fleet',
         'deterministic',
-        `Created isolated worktrees (staging: ${wtCtx.stagingWorktreePath}).`
+        `Created unified session worktree (${wtCtx.stagingWorktreePath} on branch \`${wtCtx.stagingBranch}\`).`
       );
     }
 
@@ -906,6 +906,7 @@ export class FleetOrchestrator {
 
     const testTimeoutMs = settings.testTimeoutSeconds * 1000;
     const approvedVerdictsByWorker: Record<string, WorkerEvalVerdict> = {};
+    const consecutiveFailuresByWorker: Record<string, number> = {};
 
     for (let iteration = 1; iteration <= maxRounds; iteration++) {
       if (abortController.signal.aborted) {
@@ -990,15 +991,15 @@ export class FleetOrchestrator {
 
       await Promise.all(workerPromises);
 
-      // Deterministic Merge & Test Gate (0 LLM tokens)
+      // Deterministic Verification & Test Gate (0 LLM tokens)
       session.runState.phase = 'merge_gate';
       await this.appendSessionLog(
         session,
         'MergeGate',
         'deterministic',
         activePlan.testCommand.trim()
-          ? `Merging worker branches into ${wtCtx.stagingBranch} and running \`${activePlan.testCommand}\`...`
-          : `Merging worker branches into ${wtCtx.stagingBranch} (no test command configured)...`
+          ? `Verifying unified branch ${wtCtx.stagingBranch} and running \`${activePlan.testCommand}\`...`
+          : `Verifying unified branch ${wtCtx.stagingBranch} (no test command configured)...`
       );
 
       const failedWorkers = session.runState.workers
@@ -1011,6 +1012,7 @@ export class FleetOrchestrator {
         iteration,
         testCommand: activePlan.testCommand,
         testTimeoutMs,
+        subtasks: activePlan.subtasks,
         failedWorkers,
       });
 
@@ -1109,12 +1111,15 @@ export class FleetOrchestrator {
         evalSummary: evalResult.verdict.summary,
       });
 
-      // Track per-worker approval memory so approved workers are skipped on selective re-execution
+      // Track per-worker approval memory & consecutive failure counts
       for (const wv of evalResult.verdict.workerVerdicts ?? []) {
         if (wv.approved) {
           approvedVerdictsByWorker[wv.workerId] = wv;
+          consecutiveFailuresByWorker[wv.workerId] = 0;
         } else {
           delete approvedVerdictsByWorker[wv.workerId];
+          consecutiveFailuresByWorker[wv.workerId] =
+            (consecutiveFailuresByWorker[wv.workerId] ?? 0) + 1;
         }
       }
 
@@ -1166,18 +1171,47 @@ export class FleetOrchestrator {
         .filter((wv) => wv.approved)
         .map((wv) => wv.workerId);
 
-      // Before launching the next worker iteration, refine the plan using the Evaluation Report
+      // Gate mid-loop High-Tier Plan Refinement behind an explicit `needsReplan` signal,
+      // a merge conflict, or a worker failing 2 consecutive rounds. For routine local bugs,
+      // the Evaluator's per-worker feedback is already sufficient (0 High-Tier Planner tokens).
       if (iteration < maxRounds) {
         if (abortController.signal.aborted) {
           throw new Error('Cancelled by user.');
         }
+
+        const hasMergeConflict = Object.values(gateResult.workerDiffs ?? {}).some((d) =>
+          Boolean(d.mergeConflict)
+        );
+        const repeatedFailureWorkers = rejectedWorkerIds.filter(
+          (id) => (consecutiveFailuresByWorker[id] ?? 0) >= 2
+        );
+        const shouldReplan =
+          Boolean(evalResult.verdict.needsReplan) ||
+          hasMergeConflict ||
+          repeatedFailureWorkers.length > 0;
+
+        if (!shouldReplan) {
+          await this.appendSessionLog(
+            session,
+            'Planner',
+            'deterministic',
+            `Skipped mid-loop replanning (needsReplan=false): dispatching [${rejectedWorkerIds.join(', ') || 'all'}] directly with Evaluator feedback for Iteration ${iteration + 1}.`
+          );
+          continue;
+        }
+
+        const replanReason = evalResult.verdict.needsReplan
+          ? 'evaluator requested replan'
+          : hasMergeConflict
+            ? 'merge conflict detected'
+            : `repeated failures on [${repeatedFailureWorkers.join(', ')}]`;
 
         session.runState.phase = 'planning';
         await this.appendSessionLog(
           session,
           'Planner',
           'high',
-          `Refining plan.md for rejected worker(s) [${rejectedWorkerIds.join(', ') || 'all'}] before Iteration ${iteration + 1}...`
+          `Refining plan.md (${replanReason}) for rejected worker(s) [${rejectedWorkerIds.join(', ') || 'all'}] before Iteration ${iteration + 1}...`
         );
 
         try {

@@ -61,7 +61,16 @@ export function parseExecutionPlan(
     if (ownedPaths.length === 0) {
       throw new Error(`Subtask "${id}" must declare at least one ownedPath.`);
     }
-    return { id, role, ownedPaths, instructions };
+    let subtaskTestCmd: string | undefined;
+    if (typeof obj.testCommand === 'string') {
+      const rawSubCmd = obj.testCommand.trim();
+      if (rawSubCmd && !/^(none|n\/a|null)$/i.test(rawSubCmd)) {
+        subtaskTestCmd = rawSubCmd;
+      }
+    }
+    return subtaskTestCmd
+      ? { id, role, ownedPaths, instructions, testCommand: subtaskTestCmd }
+      : { id, role, ownedPaths, instructions };
   });
 
   const acceptanceCriteria = Array.isArray(data.acceptanceCriteria)
@@ -108,6 +117,7 @@ export function parseEvalVerdict(rawText: string, gateSucceeded: boolean): EvalV
     summary,
     issues,
     feedbackByWorker,
+    needsReplan: Boolean(data.needsReplan),
   };
 }
 
@@ -152,5 +162,6 @@ export function parseWorkerEvalVerdict(
     issues,
     feedback: approved ? '' : feedback,
     changedFiles: meta.changedFiles,
+    needsReplan: approved ? false : Boolean(data.needsReplan),
   };
 }

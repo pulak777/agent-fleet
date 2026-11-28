@@ -12,6 +12,37 @@ export interface WorkerWorktreeHandle {
   worktreePath: string;
 }
 
+const worktreeLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes Git index/commit operations inside a shared unified worktree so parallel
+ * workers with disjoint `ownedPaths` never collide on `.git/index.lock` and produce
+ * clean linear commits.
+ */
+export async function withWorktreeCommitLock<T>(
+  worktreeDir: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = path.resolve(worktreeDir);
+  const prev = worktreeLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  worktreeLocks.set(key, chained);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (worktreeLocks.get(key) === chained) {
+      worktreeLocks.delete(key);
+    }
+  }
+}
+
 export interface RunWorktreeContext extends PersistedWorktreeInfo {
   /**
    * Commit to reset `_staging` to before merging worker branches on each round.
@@ -68,14 +99,13 @@ export class WorktreeManager {
 
     await this.addWorktree(resolvedRepo, stagingWorktreePath, stagingBranch, baseCommit);
 
-    const workers: WorkerWorktreeHandle[] = [];
-    for (const workerId of workerIds) {
-      const safeId = workerId.replace(/[^a-zA-Z0-9_-]/g, '-');
-      const branch = `agent/fleet-${runId}-${safeId}`;
-      const worktreePath = path.join(runRootDir, safeId);
-      await this.addWorktree(resolvedRepo, worktreePath, branch, baseCommit);
-      workers.push({ workerId, branch, worktreePath });
-    }
+    // Unified single worktree: all parallel workers share the session's staging worktree & branch
+    // with strictly disjoint ownedPaths and serialized commits for clean linear Git history.
+    const workers: WorkerWorktreeHandle[] = workerIds.map((workerId) => ({
+      workerId,
+      branch: stagingBranch,
+      worktreePath: stagingWorktreePath,
+    }));
 
     return {
       runId,
@@ -91,28 +121,21 @@ export class WorktreeManager {
   }
 
   /**
-   * Creates fresh worker worktrees branched from an existing session's `stagingBranch` HEAD
-   * so post-evaluation refinement rounds build on top of the session's integrated changes
-   * while preserving `baseCommit` for total session diff calculation.
+   * Reuses an existing session's unified staging worktree for post-evaluation refinement rounds
+   * while recording `iterationBaseCommit` at the current staging HEAD and preserving `baseCommit`
+   * for total session diff calculation.
    */
   async createRefinementWorktrees(
     persisted: PersistedWorktreeInfo,
-    newRunId: string,
+    _newRunId: string,
     workerIds: string[]
   ): Promise<RunWorktreeContext> {
     const stagingHead = await getHeadCommit(persisted.stagingWorktreePath);
-    const repoHash = this.getRepoHash(persisted.repoDir);
-    const workersRoot = path.join(this.storageRootDir, 'worktrees', repoHash, newRunId);
-    await fs.mkdir(workersRoot, { recursive: true });
-
-    const workers: WorkerWorktreeHandle[] = [];
-    for (const workerId of workerIds) {
-      const safeId = workerId.replace(/[^a-zA-Z0-9_-]/g, '-');
-      const branch = `agent/fleet-${newRunId}-${safeId}`;
-      const worktreePath = path.join(workersRoot, safeId);
-      await this.addWorktree(persisted.repoDir, worktreePath, branch, stagingHead);
-      workers.push({ workerId, branch, worktreePath });
-    }
+    const workers: WorkerWorktreeHandle[] = workerIds.map((workerId) => ({
+      workerId,
+      branch: persisted.stagingBranch,
+      worktreePath: persisted.stagingWorktreePath,
+    }));
 
     return {
       ...persisted,
@@ -122,28 +145,19 @@ export class WorktreeManager {
   }
 
   /**
-   * Replaces ephemeral worker worktrees when mid-loop plan refinement changes the worker set
-   * (e.g. adding, removing, or renaming workers) while preserving the session's staging worktree.
+   * Updates worker handles when mid-loop plan refinement changes the worker set
+   * while keeping the single unified session worktree intact.
    */
   async replaceWorkerWorktrees(
     ctx: RunWorktreeContext,
-    newRunId: string,
+    _newRunId: string,
     workerIds: string[]
   ): Promise<RunWorktreeContext> {
-    await this.cleanupWorkers(ctx);
-    const startPoint = ctx.iterationBaseCommit || ctx.baseCommit;
-    const repoHash = this.getRepoHash(ctx.repoDir);
-    const workersRoot = path.join(this.storageRootDir, 'worktrees', repoHash, newRunId);
-    await fs.mkdir(workersRoot, { recursive: true });
-
-    const workers: WorkerWorktreeHandle[] = [];
-    for (const workerId of workerIds) {
-      const safeId = workerId.replace(/[^a-zA-Z0-9_-]/g, '-');
-      const branch = `agent/fleet-${newRunId}-${safeId}`;
-      const worktreePath = path.join(workersRoot, safeId);
-      await this.addWorktree(ctx.repoDir, worktreePath, branch, startPoint);
-      workers.push({ workerId, branch, worktreePath });
-    }
+    const workers: WorkerWorktreeHandle[] = workerIds.map((workerId) => ({
+      workerId,
+      branch: ctx.stagingBranch,
+      worktreePath: ctx.stagingWorktreePath,
+    }));
 
     return {
       ...ctx,
@@ -236,12 +250,18 @@ export class WorktreeManager {
   }
 
   /**
-   * Removes worker worktrees & branches while keeping the session's staging worktree
-   * alive for diff review, file-level discard, refinement, or merge/apply.
+   * Removes any separate worker worktrees & branches (no-op in unified single-worktree mode,
+   * where all workers share the session's staging worktree).
    */
   async cleanupWorkers(ctx: RunWorktreeContext): Promise<void> {
+    const stagingPathResolved = path.resolve(ctx.stagingWorktreePath);
     const workerParents = new Set<string>();
+    let removedAny = false;
     for (const w of ctx.workers) {
+      if (path.resolve(w.worktreePath) === stagingPathResolved || w.branch === ctx.stagingBranch) {
+        continue;
+      }
+      removedAny = true;
       await runGit(ctx.repoDir, ['worktree', 'remove', '--force', w.worktreePath]);
       await fs.rm(w.worktreePath, { recursive: true, force: true }).catch(() => undefined);
       await runGit(ctx.repoDir, ['branch', '-D', w.branch]);
@@ -253,7 +273,9 @@ export class WorktreeManager {
     for (const dir of workerParents) {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
-    await runGit(ctx.repoDir, ['worktree', 'prune']);
+    if (removedAny) {
+      await runGit(ctx.repoDir, ['worktree', 'prune']);
+    }
   }
 
   /**

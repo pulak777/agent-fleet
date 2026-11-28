@@ -129,6 +129,7 @@ export async function runEvaluatorAgent(options: EvaluatorRunOptions): Promise<E
           issues: [`Merge conflict on branch ${worker.branch}`],
           feedback: `Your branch caused a Git merge conflict. Restrict edits strictly to your ownedPaths [${worker.ownedPaths.join(', ')}] and resolve the conflict:\n${workerDiff.mergeConflict.slice(0, 1200)}`,
           changedFiles,
+          needsReplan: true,
         };
       }
 
@@ -240,6 +241,9 @@ export async function runEvaluatorAgent(options: EvaluatorRunOptions): Promise<E
       : `All ${workerVerdicts.length} workers approved (avg score ${avgScore.toFixed(2)}): ${workerVerdicts.map((v) => `${v.workerId} ${v.score.toFixed(2)}`).join(', ')}.`
     : `${approvedWorkers.length}/${workerVerdicts.length} worker(s) approved; selectively sending back [${rejectedWorkers.map((v) => v.workerId).join(', ')}] for re-execution.`;
 
+  const needsReplan =
+    !overallApproved && workerVerdicts.some((v) => !v.approved && Boolean(v.needsReplan));
+
   const verdict: EvalVerdict = {
     approved: overallApproved,
     score: avgScore,
@@ -247,6 +251,7 @@ export async function runEvaluatorAgent(options: EvaluatorRunOptions): Promise<E
     issues,
     feedbackByWorker,
     workerVerdicts,
+    needsReplan,
   };
 
   return {

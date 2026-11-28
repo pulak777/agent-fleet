@@ -26,6 +26,8 @@ export interface Subtask {
   role: string;
   ownedPaths: string[];
   instructions: string;
+  /** Optional scoped verification/test command for this worker's module/service. */
+  testCommand?: string;
 }
 
 export interface ExecutionPlan {
@@ -83,6 +85,8 @@ export interface WorkerEvalVerdict {
   changedFiles: ChangedFileSummary[];
   /** True when carried forward from a previously approved iteration without re-running the Evaluator LLM. */
   carriedForward?: boolean;
+  /** True when a contract/architecture/ownership/testCommand issue requires High-Tier Planner refinement. */
+  needsReplan?: boolean;
 }
 
 export interface EvalVerdict {
@@ -92,6 +96,8 @@ export interface EvalVerdict {
   issues: string[];
   feedbackByWorker: Record<string, string>;
   workerVerdicts?: WorkerEvalVerdict[];
+  /** True when mid-loop High-Tier Planner refinement is needed before the next worker iteration. */
+  needsReplan?: boolean;
 }
 
 export interface RoundRecord {

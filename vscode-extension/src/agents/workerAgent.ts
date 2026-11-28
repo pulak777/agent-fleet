@@ -26,14 +26,17 @@ export interface WorkerAgentResult {
  */
 export async function runWorkerAgent(options: WorkerAgentRunOptions): Promise<WorkerAgentResult> {
   const { subtask, branch, worktreePath } = options;
+  let committed = false;
   const tools = makeWorkerTools({
     worktreeDir: worktreePath,
     branchName: branch,
     ownedPaths: subtask.ownedPaths,
     testTimeoutMs: options.testTimeoutMs,
+    onCommitted: () => {
+      committed = true;
+    },
   });
 
-  let committed = false;
   let lastTool: string | undefined;
   let toolCalls = 0;
 
@@ -55,19 +58,18 @@ export async function runWorkerAgent(options: WorkerAgentRunOptions): Promise<Wo
       onToolCall: (toolName, input) => {
         toolCalls += 1;
         lastTool = toolName;
-        if (toolName === 'commit_worktree') {
-          committed = true;
-        }
         options.onToolCall?.(subtask.id, toolName, input);
       },
     });
 
-    // Safety net: if the worker forgot to call commit_worktree, auto-commit any staged/unstaged changes
+    // Safety net: if the worker forgot to call commit_worktree (or exited after a compile error),
+    // auto-commit any remaining owned changes so partial work is preserved for the Gate/Evaluator.
     if (!committed) {
       const commitTool = tools.find((t) => t.name === 'commit_worktree');
       if (commitTool) {
         const res = await commitTool.execute({
           message: `chore(${subtask.id}): auto-commit worker changes (iter ${options.iteration})`,
+          _skipCompileCheck: true,
         });
         if (res.status === 'committed') {
           committed = true;

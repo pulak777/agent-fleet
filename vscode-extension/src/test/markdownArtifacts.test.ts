@@ -33,6 +33,7 @@ describe('markdownArtifacts', () => {
           id: 'worker-tests',
           role: 'Unit Tests',
           ownedPaths: ['tests/limiter.test.ts'],
+          testCommand: 'pytest tests/limiter.test.ts',
           instructions: 'Write unit tests covering refill and burst behavior.',
         },
       ],

@@ -208,6 +208,22 @@ export function summarizeToolCallForLedger(
   const status = String(output.status ?? 'ok');
   const errMsg = typeof output.message === 'string' ? output.message.slice(0, 180) : '';
 
+  if (toolName === 'edit_file') {
+    const relPath = String(input.rel_path ?? output.path ?? '');
+    if (status === 'success') {
+      const added = typeof output.addedLines === 'number' ? output.addedLines : 0;
+      const removed = typeof output.removedLines === 'number' ? output.removedLines : 0;
+      return {
+        summaryLine: `edit_file("${relPath}") -> PATCHED (+${added}/-${removed} lines)`,
+        priority: 'high',
+      };
+    }
+    return {
+      summaryLine: `edit_file("${relPath}") -> ERROR: ${errMsg}`,
+      priority: 'high',
+    };
+  }
+
   if (toolName === 'write_file') {
     const relPath = String(input.rel_path ?? output.path ?? '');
     const content = typeof input.content === 'string' ? input.content : '';
@@ -294,6 +310,17 @@ export function summarizeToolCallForLedger(
 
   if (toolName === 'commit_worktree') {
     const msg = String(input.message ?? '').slice(0, 80);
+    if (status === 'compile_error') {
+      const cmd = typeof output.command === 'string' ? output.command : 'compile check';
+      const tail = String(output.output ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(-180);
+      return {
+        summaryLine: `commit_worktree("${msg}") -> COMPILE_ERROR (${cmd})${tail ? ` | ${tail}` : ''}`,
+        priority: 'high',
+      };
+    }
     return {
       summaryLine: `commit_worktree("${msg}") -> ${status}${errMsg ? `: ${errMsg}` : ''}`,
       priority: 'high',
@@ -451,6 +478,59 @@ export function compactConversationState(input: CompactionInput): CompactionOutc
     didCompact,
     evictedTurns,
   };
+}
+
+export interface ChatMessagePlanItem {
+  role: 'user' | 'assistant';
+  text?: string;
+  turn?: ConversationTurn;
+}
+
+/**
+ * Computes a strictly protocol-compliant message layout that preserves an IMMUTABLE
+ * `messages[0]` prefix (`[SYSTEM INSTRUCTIONS] + [USER TASK]`) across all tool rounds
+ * and compaction events so OpenAI/Anthropic/Copilot provider prompt caches stay warm.
+ *
+ * When `workingMemoryBlock` or `finalInstruction` is non-empty, they are placed AFTER
+ * `messages[0]` as a clean `[Assistant ack, User continuation]` pair rather than mutating
+ * `messages[0]`, guaranteeing zero consecutive User messages and zero orphaned tool_call_ids.
+ */
+export function planChatMessageLayout(params: {
+  basePromptText: string;
+  workingMemoryBlock: string;
+  turns: ConversationTurn[];
+  finalInstruction?: string;
+}): ChatMessagePlanItem[] {
+  const { basePromptText, workingMemoryBlock, turns, finalInstruction } = params;
+  const items: ChatMessagePlanItem[] = [{ role: 'user', text: basePromptText }];
+
+  const dynamicParts: string[] = [];
+  if (workingMemoryBlock) {
+    dynamicParts.push(workingMemoryBlock);
+  }
+  if (finalInstruction) {
+    dynamicParts.push(finalInstruction);
+  }
+
+  if (dynamicParts.length > 0) {
+    items.push({
+      role: 'assistant',
+      text: 'Acknowledged. Continuing from the compacted working memory.',
+    });
+    items.push({
+      role: 'user',
+      text: dynamicParts.join('\n\n'),
+    });
+  }
+
+  for (const turn of turns) {
+    if (turn.toolCalls.length > 0) {
+      items.push({ role: 'assistant', turn });
+      items.push({ role: 'user', turn });
+    }
+  }
+
+  return items;
 }
 
 /**

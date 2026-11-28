@@ -3,6 +3,7 @@ import {
   compactConversationState,
   extractCodeSignatures,
   isRecoverableContextError,
+  planChatMessageLayout,
   shapeToolResultForContext,
   summarizeToolCallForLedger,
   type ConversationTurn,
@@ -122,5 +123,71 @@ public class JobSchedulerService {
     expect(isRecoverableContextError(new Error('This model maximum context length is 12078 tokens'))).toBe(true);
     expect(isRecoverableContextError(new Error('Request cancelled by user.'))).toBe(false);
     expect(isRecoverableContextError(new Error('401 Unauthorized'))).toBe(false);
+  });
+
+  it('preserves an immutable messages[0] prefix across compaction and final-round folding for prompt caching', () => {
+    const basePromptText = '[SYSTEM INSTRUCTIONS]\nYou are a worker.\n\n[USER TASK]\nImplement add().';
+    const sampleTurn: ConversationTurn = {
+      round: 1,
+      assistantText: '',
+      toolCalls: [
+        {
+          callId: 'c1',
+          name: 'edit_file',
+          input: { rel_path: 'math.mjs', target: 'a', replacement: 'b' },
+          resultText: '{"status":"success"}',
+          summaryLine: 'edit_file("math.mjs") -> PATCHED (+1/-1 lines)',
+          priority: 'high',
+        },
+      ],
+    };
+
+    const beforeCompact = planChatMessageLayout({
+      basePromptText,
+      workingMemoryBlock: '',
+      turns: [sampleTurn],
+    });
+    const afterCompact = planChatMessageLayout({
+      basePromptText,
+      workingMemoryBlock: '[COMPACTED WORKING MEMORY]\n- [R1] edit_file("math.mjs") -> PATCHED',
+      turns: [sampleTurn],
+    });
+    const finalRound = planChatMessageLayout({
+      basePromptText,
+      workingMemoryBlock: '[COMPACTED WORKING MEMORY]\n- [R1] edit_file("math.mjs") -> PATCHED',
+      turns: [],
+      finalInstruction: '[FINAL ROUND] Produce final response.',
+    });
+
+    // messages[0] is byte-for-byte immutable in all 3 states
+    expect(beforeCompact[0]).toEqual({ role: 'user', text: basePromptText });
+    expect(afterCompact[0]).toEqual({ role: 'user', text: basePromptText });
+    expect(finalRound[0]).toEqual({ role: 'user', text: basePromptText });
+
+    // Strictly alternating user/assistant roles (zero consecutive user messages)
+    for (const layout of [beforeCompact, afterCompact, finalRound]) {
+      for (let i = 1; i < layout.length; i++) {
+        expect(layout[i].role).not.toBe(layout[i - 1].role);
+      }
+    }
+  });
+
+  it('summarizes edit_file and commit_worktree compile_error with high priority', () => {
+    const editSummary = summarizeToolCallForLedger(
+      'edit_file',
+      { rel_path: 'src/math.ts', target: 'a', replacement: 'b\nc' },
+      { status: 'success', path: 'src/math.ts', removedLines: 1, addedLines: 2 }
+    );
+    expect(editSummary.priority).toBe('high');
+    expect(editSummary.summaryLine).toContain('PATCHED (+2/-1 lines)');
+
+    const compileSummary = summarizeToolCallForLedger(
+      'commit_worktree',
+      { message: 'feat: add math' },
+      { status: 'compile_error', command: 'npx tsc --noEmit', output: 'TS2304: Cannot find name foo' }
+    );
+    expect(compileSummary.priority).toBe('high');
+    expect(compileSummary.summaryLine).toContain('COMPILE_ERROR');
+    expect(compileSummary.summaryLine).toContain('TS2304');
   });
 });

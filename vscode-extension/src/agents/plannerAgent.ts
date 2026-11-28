@@ -1,6 +1,6 @@
 import type { DetectedTestRunner } from '../git/gitRunner';
 import { findOwnedPathOverlaps } from '../tools/pathGuard';
-import { makePlannerTools } from '../tools/plannerTools';
+import { buildWorkspaceRepoMap, makePlannerTools } from '../tools/plannerTools';
 import type { ExecutionPlan, LmClient, LmResponse } from '../types';
 import { parseExecutionPlan } from './jsonParser';
 import { buildPlannerSystemPrompt } from './prompts';
@@ -39,12 +39,19 @@ export async function runPlannerAgent(options: PlannerRunOptions): Promise<Plann
   );
   const tools = makePlannerTools(options.workspaceRoot);
 
+  // Pre-inject a deterministic 0-LLM-token repo tree + symbol digest on Round 1
+  // so the High-Tier Planner avoids burning discovery rounds on list_files/search_text.
+  const repoMap = await buildWorkspaceRepoMap(options.workspaceRoot);
+  const repoMapBlock = repoMap
+    ? `\n\n# Workspace File Tree & Symbol Map (Pre-Indexed)\n${repoMap}`
+    : '';
+
   const contextBlock =
     options.contextSnippets && options.contextSnippets.length > 0
       ? `\n\n# Attached Editor Context\n${options.contextSnippets.join('\n\n')}`
       : '';
 
-  let userPrompt = `${options.userPrompt}${contextBlock}`;
+  let userPrompt = `${options.userPrompt}${repoMapBlock}${contextBlock}`;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let calls = 0;
@@ -85,7 +92,7 @@ export async function runPlannerAgent(options: PlannerRunOptions): Promise<Plann
         `Attempt ${attempt}/2 rejected (${lastError}). Response preview: "${preview || '<empty>'}"`
       );
       userPrompt =
-        `${options.userPrompt}${contextBlock}\n\n` +
+        `${options.userPrompt}${repoMapBlock}${contextBlock}\n\n` +
         `Your previous plan was rejected due to a schema or ownership error: ${lastError}\n` +
         `Please return ONLY a valid JSON ExecutionPlan with strictly disjoint ownedPaths.`;
     }

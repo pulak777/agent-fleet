@@ -34,10 +34,12 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it('runs High Planner -> 2 Low Parallel Workers -> Deterministic Gate -> High Evaluator reject/fix/approve while keeping main working tree untouched', async () => {
+  it('runs High Planner (with pre-injected repo map) -> 2 Low Parallel Workers (unified worktree, edit_file, pre-commit check, scoped testCommand) -> Gate -> High Evaluator (skipping Planner when needsReplan=false)', async () => {
     let plannerCalls = 0;
     const evalCallsByWorker: Record<string, number> = {};
-    let sawEvalReportInPlannerRefine = false;
+    let sawPreInjectedRepoMap = false;
+    let sawScopedTestCmd = false;
+    let sawPreCommitCompileError = false;
     const workerCallsById: Record<string, number> = {};
 
     const mockLmClient: LmClient = {
@@ -45,11 +47,9 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         if (options.role === 'planner') {
           expect(options.tier).toBe('high');
           plannerCalls += 1;
-          if (options.userPrompt.includes('# Latest Per-Worker Evaluation Report')) {
-            sawEvalReportInPlannerRefine = true;
-            expect(options.userPrompt).toContain('missing TypeError validation');
-            expect(options.userPrompt).toContain('ALREADY APPROVED workers');
-            expect(options.userPrompt).toContain('worker-test');
+          if (options.userPrompt.includes('# Workspace File Tree & Symbol Map (Pre-Indexed)')) {
+            sawPreInjectedRepoMap = true;
+            expect(options.userPrompt).toContain('README.md');
           }
           // Attempt 1 intentionally returns overlapping paths to verify disjoint validation retry
           if (plannerCalls === 1) {
@@ -85,12 +85,14 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
                   id: 'worker-impl',
                   role: 'Implementation',
                   ownedPaths: ['math.mjs'],
+                  testCommand: 'node --check math.mjs',
                   instructions: 'Export add(a, b) with numeric type validation.',
                 },
                 {
                   id: 'worker-test',
                   role: 'Unit Tests',
                   ownedPaths: ['test_math.mjs'],
+                  testCommand: 'node test_math.mjs',
                   instructions: 'Test add(a, b) including invalid input TypeError.',
                 },
               ],
@@ -101,6 +103,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         if (options.role === 'worker') {
           expect(options.tier).toBe('low');
           const writeTool = options.tools!.find((t) => t.name === 'write_file')!;
+          const editTool = options.tools!.find((t) => t.name === 'edit_file')!;
           const commitTool = options.tools!.find((t) => t.name === 'commit_worktree')!;
 
           const isImpl = options.systemPrompt.includes('"worker-impl"');
@@ -108,6 +111,9 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
           workerCallsById[wid] = (workerCallsById[wid] ?? 0) + 1;
 
           if (isImpl) {
+            if (options.userPrompt.includes('node --check math.mjs')) {
+              sawScopedTestCmd = true;
+            }
             // Verify ownership guard blocks writing to test_math.mjs
             const blocked = await writeTool.execute({
               rel_path: 'test_math.mjs',
@@ -115,15 +121,40 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
             });
             expect(blocked.status).toBe('error');
 
-            // Round 1 forgets TypeError validation; Round 2 fixes it after Evaluator feedback
-            const code =
-              workerCallsById[wid] === 1
-                ? 'export function add(a, b) { return a + b; }\n'
-                : 'export function add(a, b) { if (typeof a !== "number" || typeof b !== "number") throw new TypeError("numbers required"); return a + b; }\n';
-            const wRes = await writeTool.execute({ rel_path: 'math.mjs', content: code });
-            expect(wRes.status).toBe('success');
-            options.onToolCall?.('write_file', { rel_path: 'math.mjs' });
-            await commitTool.execute({ message: `feat: impl iter ${workerCallsById[wid]}` });
+            if (workerCallsById[wid] === 1) {
+              // First try writing broken JS syntax to verify 0-token pre-commit compile check catches it locally
+              await writeTool.execute({
+                rel_path: 'math.mjs',
+                content: 'export function add(a, b) { return a + ; }\n',
+              });
+              const failedCommit = await commitTool.execute({ message: 'broken syntax' });
+              expect(failedCommit.status).toBe('compile_error');
+              sawPreCommitCompileError = true;
+
+              // Fix syntax using surgical edit_file (still missing TypeError validation for Round 1 eval)
+              const patchRes = await editTool.execute({
+                rel_path: 'math.mjs',
+                target: 'return a + ;',
+                replacement: 'return a + b;',
+              });
+              expect(patchRes.status).toBe('success');
+              options.onToolCall?.('edit_file', { rel_path: 'math.mjs' });
+            } else {
+              // Round 2: use surgical edit_file to add TypeError validation
+              const patchRes = await editTool.execute({
+                rel_path: 'math.mjs',
+                target: 'export function add(a, b) { return a + b; }',
+                replacement:
+                  'export function add(a, b) { if (typeof a !== "number" || typeof b !== "number") throw new TypeError("numbers required"); return a + b; }',
+              });
+              expect(patchRes.status).toBe('success');
+              options.onToolCall?.('edit_file', { rel_path: 'math.mjs' });
+            }
+
+            const commitRes = await commitTool.execute({
+              message: `feat: impl iter ${workerCallsById[wid]}`,
+            });
+            expect(commitRes.status).toBe('committed');
             options.onToolCall?.('commit_worktree', {});
           } else {
             const testCode = [
@@ -135,7 +166,8 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
             const wRes = await writeTool.execute({ rel_path: 'test_math.mjs', content: testCode });
             expect(wRes.status).toBe('success');
             options.onToolCall?.('write_file', { rel_path: 'test_math.mjs' });
-            await commitTool.execute({ message: 'test: add unit test' });
+            const commitRes = await commitTool.execute({ message: 'test: add unit test' });
+            expect(commitRes.status).toBe('committed');
             options.onToolCall?.('commit_worktree', {});
           }
 
@@ -157,7 +189,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         evalCallsByWorker[evalWid] = (evalCallsByWorker[evalWid] ?? 0) + 1;
 
         if (isImplEval && evalCallsByWorker[evalWid] === 1) {
-          // Round 1: worker-impl is rejected individually due to missing TypeError validation
+          // Round 1: routine local bug -> needsReplan: false (no High-Tier Planner call needed!)
           return {
             modelId: 'high-opus',
             modelName: 'High Opus',
@@ -170,6 +202,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
               summary: 'math.mjs is missing TypeError validation required by acceptance criteria.',
               issues: ['add(a, b) does not throw TypeError for non-number inputs'],
               feedback: 'Add TypeError check when a or b is not a number in math.mjs.',
+              needsReplan: false,
             }),
           };
         }
@@ -186,6 +219,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
             summary: `${evalWid} satisfies all acceptance criteria.`,
             issues: [],
             feedback: '',
+            needsReplan: false,
           }),
         };
       },
@@ -212,8 +246,11 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
       settings,
     });
 
-    expect(plannerCalls).toBe(3); // Attempt 1 overlapping retry + initial valid plan + post-eval selective refinement before Round 2
-    expect(sawEvalReportInPlannerRefine).toBe(true);
+    // Attempt 1 overlapping retry + initial valid plan; mid-loop Planner SKIPPED because needsReplan=false!
+    expect(plannerCalls).toBe(2);
+    expect(sawPreInjectedRepoMap).toBe(true);
+    expect(sawScopedTestCmd).toBe(true);
+    expect(sawPreCommitCompileError).toBe(true);
     // Individual per-worker evaluation + 0-token carry-forward of unchanged approved worker on Round 2:
     expect(evalCallsByWorker['worker-impl']).toBe(2); // Round 1 rejected, Round 2 approved
     expect(evalCallsByWorker['worker-test']).toBe(1); // Approved on Round 1, carried forward with 0 tokens on Round 2!
@@ -225,6 +262,22 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     expect(state.lastVerdict?.approved).toBe(true);
     expect(state.lastVerdict?.workerVerdicts?.find((v) => v.workerId === 'worker-test')?.carriedForward).toBe(true);
     expect(state.changedFiles.map((f) => f.path).sort()).toEqual(['math.mjs', 'test_math.mjs']);
+
+    // Verify unified worktree produced clean linear commit history (zero merge commits!)
+    const wtInfo = orchestrator.getSessionWorktreeInfo()!;
+    const mergeCommits = await runGit(wtInfo.stagingWorktreePath, [
+      'log',
+      '--merges',
+      `${wtInfo.baseCommit}..HEAD`,
+      '--oneline',
+    ]);
+    expect(mergeCommits.stdout.trim()).toBe('');
+    const linearCommits = await runGit(wtInfo.stagingWorktreePath, [
+      'log',
+      `${wtInfo.baseCommit}..HEAD`,
+      '--oneline',
+    ]);
+    expect(linearCommits.stdout.trim().split('\n').length).toBe(3); // iter1 impl + iter1 test + iter2 impl
 
     // Verify telemetry tracks High-Tier vs Low-Tier offload
     expect(state.telemetry.lowTierTokens).toBeGreaterThan(state.telemetry.highTierTokens);
@@ -238,5 +291,119 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     // Clean up staging
     await orchestrator.discardActiveStaging();
     expect(orchestrator.getActiveWorktreeContext()).toBeNull();
+  });
+
+  it('triggers mid-loop High-Tier Planner refinement when Evaluator sets needsReplan=true', async () => {
+    let plannerCalls = 0;
+    let evalCalls = 0;
+    let sawEvalReportInPlannerRefine = false;
+
+    const mockLmClient: LmClient = {
+      async sendRequest(options: LmRequestOptions): Promise<LmResponse> {
+        if (options.role === 'planner') {
+          plannerCalls += 1;
+          if (options.userPrompt.includes('# Latest Per-Worker Evaluation Report')) {
+            sawEvalReportInPlannerRefine = true;
+            expect(options.userPrompt).toContain('contract mismatch');
+          }
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 100,
+            outputTokens: 80,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              summary: 'Build service module',
+              testCommand: 'node -e "process.exit(0)"',
+              acceptanceCriteria: ['service exports run()'],
+              subtasks: [
+                {
+                  id: 'worker-svc',
+                  role: 'Service',
+                  ownedPaths: ['svc.mjs'],
+                  instructions:
+                    plannerCalls === 1 ? 'Export start()' : 'Export run() as required by contract',
+                },
+              ],
+            }),
+          };
+        }
+
+        if (options.role === 'worker') {
+          const writeTool = options.tools!.find((t) => t.name === 'write_file')!;
+          const commitTool = options.tools!.find((t) => t.name === 'commit_worktree')!;
+          const code = options.userPrompt.includes('Export run()')
+            ? 'export function run() { return true; }\n'
+            : 'export function start() { return true; }\n';
+          await writeTool.execute({ rel_path: 'svc.mjs', content: code });
+          await commitTool.execute({ message: 'feat: update svc.mjs' });
+          return {
+            modelId: 'low-flash',
+            modelName: 'Low Flash',
+            inputTokens: 120,
+            outputTokens: 90,
+            toolCallsExecuted: 2,
+            text: 'Done',
+          };
+        }
+
+        evalCalls += 1;
+        if (evalCalls === 1) {
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 100,
+            outputTokens: 60,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              approved: false,
+              score: 0.4,
+              summary: 'Subtask instructions have a contract mismatch (start vs run).',
+              issues: ['Plan specifies start() instead of run()'],
+              feedback: 'Export run() instead of start().',
+              needsReplan: true,
+            }),
+          };
+        }
+        return {
+          modelId: 'high-opus',
+          modelName: 'High Opus',
+          inputTokens: 100,
+          outputTokens: 50,
+          toolCallsExecuted: 0,
+          text: JSON.stringify({
+            approved: true,
+            score: 0.99,
+            summary: 'Contract fixed and verified.',
+            issues: [],
+            feedback: '',
+            needsReplan: false,
+          }),
+        };
+      },
+    };
+
+    const wtManager = new WorktreeManager(storageDir);
+    const orchestrator = new FleetOrchestrator(mockLmClient, wtManager);
+    const state = await orchestrator.run({
+      prompt: 'Build svc.mjs exporting run()',
+      workspaceRoot: repoDir,
+      settings: {
+        plannerModelId: '',
+        evaluatorModelId: '',
+        workerModelId: '',
+        maxWorkers: 4,
+        maxIterations: 3,
+        reviewOnPass: true,
+        testCommand: '',
+        testTimeoutSeconds: 30,
+        autoMerge: false,
+      },
+    });
+
+    expect(plannerCalls).toBe(2); // Initial plan + mid-loop replan triggered by needsReplan: true
+    expect(sawEvalReportInPlannerRefine).toBe(true);
+    expect(state.phase).toBe('awaiting_review');
+    await orchestrator.discardActiveStaging();
   });
 });

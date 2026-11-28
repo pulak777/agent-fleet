@@ -1,4 +1,5 @@
-import type { ChangedFileSummary, GateResult, WorkerDiffSummary } from '../types';
+import { isPathOwnedByWorker } from '../tools/pathGuard';
+import type { ChangedFileSummary, GateResult, Subtask, WorkerDiffSummary } from '../types';
 import { runGit, runShellCommand } from './gitRunner';
 import type { RunWorktreeContext, WorktreeManager } from './worktreeManager';
 
@@ -20,28 +21,54 @@ export function parseNameStatus(output: string): ChangedFileSummary[] {
 }
 
 async function collectWorkerDiffs(
-  ctx: RunWorktreeContext
+  ctx: RunWorktreeContext,
+  subtasks: Subtask[],
+  allIterationFiles: ChangedFileSummary[]
 ): Promise<Record<string, WorkerDiffSummary>> {
   const result: Record<string, WorkerDiffSummary> = {};
   const diffBase = ctx.iterationBaseCommit || ctx.baseCommit;
-  for (const worker of ctx.workers) {
-    const [diffRes, statusRes] = await Promise.all([
-      runGit(ctx.repoDir, ['diff', `${diffBase}..${worker.branch}`]),
-      runGit(ctx.repoDir, ['diff', '--name-status', `${diffBase}..${worker.branch}`]),
-    ]);
-    result[worker.workerId] = {
-      workerId: worker.workerId,
-      diff: diffRes.stdout.slice(0, 16_000),
-      changedFiles: parseNameStatus(statusRes.stdout),
-    };
-  }
+  const subtaskById = new Map(subtasks.map((s) => [s.id, s]));
+
+  await Promise.all(
+    ctx.workers.map(async (worker) => {
+      const ownedPaths = subtaskById.get(worker.workerId)?.ownedPaths ?? [];
+      const workerFiles =
+        ownedPaths.length > 0
+          ? allIterationFiles.filter((f) => isPathOwnedByWorker(f.path, ownedPaths))
+          : allIterationFiles;
+
+      if (workerFiles.length === 0) {
+        result[worker.workerId] = {
+          workerId: worker.workerId,
+          diff: '',
+          changedFiles: [],
+        };
+        return;
+      }
+
+      const diffRes = await runGit(ctx.stagingWorktreePath, [
+        'diff',
+        `${diffBase}..HEAD`,
+        '--',
+        ...workerFiles.map((f) => f.path),
+      ]);
+
+      result[worker.workerId] = {
+        workerId: worker.workerId,
+        diff: diffRes.stdout.slice(0, 16_000),
+        changedFiles: workerFiles,
+      };
+    })
+  );
+
   return result;
 }
 
 /**
- * Deterministic zero-LLM-token merge & integration test gate.
- * Runs inside the dedicated staging worktree so the user's active VS Code workspace
- * is never switched or mutated during refinement rounds.
+ * Deterministic zero-LLM-token verification & integration test gate.
+ * Runs inside the unified session worktree so the user's active VS Code workspace
+ * is never switched or mutated during refinement rounds, while preserving a clean
+ * linear Git commit history without merge-commit noise.
  */
 export async function executeMergeGate(options: {
   ctx: RunWorktreeContext;
@@ -49,68 +76,36 @@ export async function executeMergeGate(options: {
   iteration: number;
   testCommand: string;
   testTimeoutMs: number;
+  subtasks?: Subtask[];
   failedWorkers?: Array<{ workerId: string; error?: string }>;
 }): Promise<GateResult> {
-  const { ctx, worktreeManager, iteration, testCommand, testTimeoutMs, failedWorkers = [] } = options;
+  const {
+    ctx,
+    iteration,
+    testCommand,
+    testTimeoutMs,
+    subtasks = [],
+    failedWorkers = [],
+  } = options;
 
-  const workerDiffs = await collectWorkerDiffs(ctx);
+  const diffBase = ctx.iterationBaseCommit || ctx.baseCommit;
 
-  try {
-    await worktreeManager.resetStagingWorktree(ctx);
-  } catch (err) {
-    return {
-      iteration,
-      succeeded: false,
-      summary: `[Gate] Failed to reset staging worktree (iter ${iteration}).`,
-      failureLog: `Iteration ${iteration} staging reset failed:\n${err instanceof Error ? err.message : String(err)}`,
-      stagingBranch: ctx.stagingBranch,
-      baseBranch: ctx.baseBranch,
-      stagedDiff: '',
-      changedFiles: [],
-      workerDiffs,
-    };
-  }
-
-  // Merge all worker branches into the staging worktree
-  for (const worker of ctx.workers) {
-    const mergeRes = await runGit(ctx.stagingWorktreePath, [
-      'merge',
-      '--no-ff',
-      worker.branch,
-      '-m',
-      `merge ${worker.branch}`,
-    ]);
-    if (mergeRes.returncode !== 0) {
-      const conflictDiff = (await runGit(ctx.stagingWorktreePath, ['diff'])).stdout.slice(-2500);
-      if (workerDiffs[worker.workerId]) {
-        workerDiffs[worker.workerId].mergeConflict = conflictDiff;
-      }
-      await worktreeManager.resetStagingWorktree(ctx).catch(() => undefined);
-      return {
-        iteration,
-        succeeded: false,
-        summary: `[Gate] Merge conflict on ${worker.workerId} (${worker.branch}) (iter ${iteration}).`,
-        failureLog:
-          `Iteration ${iteration} Git merge conflict on ${worker.workerId} (${worker.branch}):\n` +
-          `${mergeRes.stdout}\n${mergeRes.stderr}\nDiff:\n${conflictDiff}`,
-        stagingBranch: ctx.stagingBranch,
-        baseBranch: ctx.baseBranch,
-        stagedDiff: '',
-        changedFiles: [],
-        workerDiffs,
-      };
-    }
-  }
-
-  // Collect staged diff and changed file list before running tests
-  const diffRes = await runGit(ctx.stagingWorktreePath, ['diff', `${ctx.baseCommit}..HEAD`]);
-  const nameStatusRes = await runGit(ctx.stagingWorktreePath, [
-    'diff',
-    '--name-status',
-    `${ctx.baseCommit}..HEAD`,
+  // Collect staged diff, total changed files (from baseCommit), and current-run files (from diffBase)
+  const [diffRes, nameStatusRes, iterNameStatusRes] = await Promise.all([
+    runGit(ctx.stagingWorktreePath, ['diff', `${ctx.baseCommit}..HEAD`]),
+    runGit(ctx.stagingWorktreePath, ['diff', '--name-status', `${ctx.baseCommit}..HEAD`]),
+    diffBase === ctx.baseCommit
+      ? Promise.resolve(null)
+      : runGit(ctx.stagingWorktreePath, ['diff', '--name-status', `${diffBase}..HEAD`]),
   ]);
+
   const stagedDiff = diffRes.stdout.slice(0, 40_000);
   const changedFiles = parseNameStatus(nameStatusRes.stdout);
+  const iterationFiles = iterNameStatusRes
+    ? parseNameStatus(iterNameStatusRes.stdout)
+    : changedFiles;
+
+  const workerDiffs = await collectWorkerDiffs(ctx, subtasks, iterationFiles);
 
   if (failedWorkers.length > 0 && changedFiles.length === 0) {
     const details = failedWorkers
@@ -152,7 +147,7 @@ export async function executeMergeGate(options: {
       succeeded: false,
       summary: `[Gate] Workers produced 0 committed file changes (iter ${iteration}).`,
       failureLog:
-        'No files were created or modified by any worker branch. Workers must write their changes and call commit_worktree.',
+        'No files were created or modified by any worker. Workers must write their changes and call commit_worktree.',
       stagingBranch: ctx.stagingBranch,
       baseBranch: ctx.baseBranch,
       stagedDiff,
@@ -166,7 +161,7 @@ export async function executeMergeGate(options: {
     return {
       iteration,
       succeeded: true,
-      summary: `[Gate] All ${ctx.workers.length} worker branch(es) merged cleanly on iteration ${iteration} (no test command configured for this task).`,
+      summary: `[Gate] All ${ctx.workers.length} worker(s) committed cleanly on iteration ${iteration} (no test command configured for this task).`,
       failureLog: '',
       stagingBranch: ctx.stagingBranch,
       baseBranch: ctx.baseBranch,
@@ -201,7 +196,7 @@ export async function executeMergeGate(options: {
   return {
     iteration,
     succeeded: true,
-    summary: `[Gate] All ${ctx.workers.length} worker branch(es) merged and \`${trimmedCmd}\` passed on iteration ${iteration}.`,
+    summary: `[Gate] All ${ctx.workers.length} worker(s) committed and \`${trimmedCmd}\` passed on iteration ${iteration}.`,
     failureLog: '',
     stagingBranch: ctx.stagingBranch,
     baseBranch: ctx.baseBranch,

@@ -32,17 +32,17 @@ export function buildPlannerSystemPrompt(
     'Lower-capability parallel worker agents will execute your assigned subtasks inside isolated Git worktrees.',
     '',
     'Your job:',
-    '1. Inspect the repository using your read-only tools (`list_files`, `read_file`, `search_text`) to understand the project language, framework, package manager, directory layout, and existing test conventions.',
+    '1. Review the pre-indexed `# Workspace File Tree & Symbol Map` in the prompt first to understand the project layout, language, and exported symbols without burning unnecessary discovery rounds. Only call `read_file`, `search_text`, or `list_files` when you need exact implementation details from specific files.',
     `2. Dynamically allocate and assign **1 to ${maxWorkers}** workers based strictly on the task's natural architecture and parallelism:`,
     '   - Allocate **1 worker** when the task is small, touches a single file, or involves tightly coupled logic where splitting would add unnecessary coordination overhead.',
     `   - Allocate **2 to ${maxWorkers} specialized workers** when the task cleanly decomposes into independent workstreams (e.g., separate modules/services, backend + UI, feature implementation + test suite, core code + docs/config).`,
     '   - Give every worker a **task-specific `id` and `role`** reflecting its concrete responsibility (e.g. `"rate-limiter"`, `"session-store"`, `"ui-components"`, `"api-tests"` — do NOT blindly default to generic two-worker boilerplate).',
     '3. Enforce **strictly disjoint `ownedPaths`**: every subtask must declare the exact file paths or disjoint directory/glob prefixes it owns. Two subtasks must NEVER share or overlap any path.',
     '4. Define crystal-clear cross-worker contracts inside `instructions` (exact file paths, exported function/class/type signatures, data shapes, error handling, and edge cases) so parallel lower-capability workers integrate cleanly on the first pass.',
-    '5. Set `testCommand` based on the actual project and task:',
-    '   - Choose the exact test or build verification command matching the language/package(s) affected by this task (e.g. `npm test`, `cd subdir && npm test`, `cargo test`, `go test ./...`, `dotnet test`, `mvn test`, `pytest`, `node --test`, `npx tsc --noEmit`, etc.).',
+    '5. Set top-level `testCommand` (full Merge Gate verification) AND optional per-subtask `testCommand` (fast scoped verification):',
+    '   - Top-level `testCommand`: the integration test/build command for the affected project(s) (e.g. `npm test`, `cd subdir && npm test`, `cargo test`, `go test ./...`, `dotnet test`, `mvn test`, `pytest`, `node --test`, `npx tsc --noEmit`, etc.), or `""` if none applies.',
+    '   - Per-subtask `testCommand` (optional): in multi-service/monorepo setups or large test suites, give each worker a fast scoped command targeting only its module/test class (e.g. `cd services/java-scheduler-app && mvn test -Dtest=SchedulerServiceTest` or `npx vitest run src/test/limiter.test.ts`) so workers get tight feedback with minimal log noise before the full gate runs.',
     '   - Never assume `pytest` or any other tool unless the project or newly created tests actually use that ecosystem.',
-    '   - If no automated test or verification command applies (e.g. pure documentation or static asset changes in a repo with no build/test script), set `"testCommand": ""`.',
     '',
     ...runnerLines,
     '',
@@ -50,13 +50,14 @@ export function buildPlannerSystemPrompt(
     '```json',
     '{',
     '  "summary": "Concise architectural summary and rationale for worker allocation",',
-    '  "testCommand": "<project-specific test/verification command, or \\"\\" if none applies>",',
+    '  "testCommand": "<project-specific full verification command, or \\"\\" if none applies>",',
     '  "acceptanceCriteria": ["Criterion 1", "Criterion 2"],',
     '  "subtasks": [',
     '    {',
     '      "id": "<task-specific-worker-id>",',
     '      "role": "<Task-Specific Worker Role>",',
     '      "ownedPaths": ["<disjoint/path/or/dir>"],',
+    '      "testCommand": "<optional scoped test command for this worker, or omit>",',
     '      "instructions": "Complete specification, exact signatures/contracts, and edge cases for this worker..."',
     '    }',
     '  ]',
@@ -67,14 +68,14 @@ export function buildPlannerSystemPrompt(
 
 export function buildWorkerSystemPrompt(subtask: Subtask, branchName: string): string {
   return [
-    `You are Worker Agent "${subtask.id}" (${subtask.role}) executing inside an isolated Git worktree on branch "${branchName}".`,
+    `You are Worker Agent "${subtask.id}" (${subtask.role}) executing inside the session Git worktree on branch "${branchName}".`,
     '',
     'Strict Rules:',
     `- You may ONLY create or edit files matching your owned paths: ${JSON.stringify(subtask.ownedPaths)}.`,
     '- Use `list_files` and `read_file` to inspect existing files and conventions before editing.',
-    '- Use `write_file` to write complete, clean, working code.',
-    '- Run project-appropriate syntax checks or targeted tests with `run_tests` when helpful.',
-    '- ALWAYS call `commit_worktree` with a concise commit message before finishing so your changes are merged by the gate.',
+    '- Prefer `edit_file(rel_path, target, replacement)` for targeted edits and bug fixes to existing files (faster and avoids rewriting unchanged code). Use `write_file` only for creating new files or full rewrites.',
+    '- Run your scoped verification command (or project-appropriate syntax/test check) with `run_tests` when helpful.',
+    '- ALWAYS call `commit_worktree` with a concise commit message before finishing. `commit_worktree` runs an automatic pre-commit syntax/compile check on your owned files — if it reports a `compile_error`, fix the error with `edit_file` and call `commit_worktree` again.',
     '- Finish with a short summary of the files you created/modified and any checks you ran.',
   ].join('\n');
 }
@@ -85,12 +86,18 @@ export function buildWorkerUserPrompt(options: {
   iteration: number;
   evaluatorFeedback?: string;
 }): string {
+  const scopedCmd = options.subtask.testCommand?.trim() || '';
+  const fullCmd = options.plan.testCommand.trim();
+  const verificationLine = scopedCmd
+    ? `\nScoped Verification Command for Your Subtask (run via \`run_tests\` before committing): \`${scopedCmd}\``
+    : fullCmd
+      ? `\nProject Verification Command: \`${fullCmd}\``
+      : '';
+
   const parts = [
     `# Overall Plan`,
     options.plan.summary,
-    options.plan.testCommand
-      ? `\nProject Verification Command: \`${options.plan.testCommand}\``
-      : '',
+    verificationLine,
     '',
     `# Your Assigned Subtask (${options.subtask.id}: ${options.subtask.role})`,
     `Owned paths: ${options.subtask.ownedPaths.join(', ')}`,
@@ -205,6 +212,10 @@ export function buildWorkerEvaluatorSystemPrompt(): string {
     '  * Catch missing requirements, subtle edge-case bugs, security issues, or weak/tautological tests inside THIS worker’s diff.',
     '  * Only set `approved: true` if THIS worker’s subtask genuinely meets its specification and quality bar.',
     '',
+    '- Decide `needsReplan` (boolean):',
+    '  * Set `"needsReplan": true` ONLY when fixing the issue requires the High-Tier Planner to change the Execution Plan (e.g., cross-worker contract/architecture mismatch, wrong `ownedPaths` ownership, missing worker/file allocation, or an invalid `testCommand`).',
+    '  * Set `"needsReplan": false` for routine local bugs inside THIS worker’s own files (missing validation check, typo, import fix, edge-case bug, test assertion fix) where your `feedback` alone is sufficient for the worker to fix it directly.',
+    '',
     'Return ONLY a valid JSON object matching this exact schema (wrapped in ```json ... ```):',
     '```json',
     '{',
@@ -212,7 +223,8 @@ export function buildWorkerEvaluatorSystemPrompt(): string {
     '  "score": 0.95,',
     '  "summary": "Concise verdict for this worker",',
     '  "issues": ["Issue 1 (empty array if approved)"],',
-    '  "feedback": "Concrete file-specific fix instructions for this worker (empty string if approved)"',
+    '  "feedback": "Concrete file-specific fix instructions for this worker (empty string if approved)",',
+    '  "needsReplan": false',
     '}',
     '```',
   ].join('\n');

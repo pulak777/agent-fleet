@@ -38,8 +38,11 @@ export function serializePlanToMarkdown(
   for (const subtask of plan.subtasks) {
     lines.push(`### ${subtask.id}: ${subtask.role}`);
     const formattedPaths = subtask.ownedPaths.map((p) => `\`${p}\``).join(', ');
-    lines.push(`- **Owned Paths**: ${formattedPaths}`, '');
-    lines.push(subtask.instructions.trim(), '');
+    lines.push(`- **Owned Paths**: ${formattedPaths}`);
+    if (subtask.testCommand?.trim()) {
+      lines.push(`- **Test Command**: \`${subtask.testCommand.trim()}\``);
+    }
+    lines.push('', subtask.instructions.trim(), '');
   }
 
   return `${lines.join('\n').trimEnd()}\n`;
@@ -198,6 +201,7 @@ export function parsePlanFromMarkdown(
     const role = (sepMatch ? sepMatch[2] : `Worker ${idx + 1}`).trim();
 
     let ownedPaths: string[] = [];
+    let subtaskTestCommand: string | undefined;
     const instructionLines: string[] = [];
     let collectingPathBullets = false;
     let foundOwnedPathsLine = false;
@@ -228,6 +232,18 @@ export function parsePlanFromMarkdown(
         }
       }
 
+      if (!subtaskTestCommand) {
+        const subTestMatch =
+          /^\s*(?:[-*]\s*)?(?:\*\*Test Command\*\*|Test Command)\s*:\s*(.*)$/i.exec(bLine);
+        if (subTestMatch) {
+          const cleaned = stripBackticks(subTestMatch[1]);
+          if (cleaned && !/^(_none\b|none|n\/a|null)$/i.test(cleaned)) {
+            subtaskTestCommand = cleaned;
+          }
+          continue;
+        }
+      }
+
       instructionLines.push(bLine);
     }
 
@@ -243,7 +259,9 @@ export function parsePlanFromMarkdown(
       throw new Error(`Subtask "${id}" must include implementation instructions.`);
     }
 
-    return { id, role, ownedPaths, instructions };
+    return subtaskTestCommand
+      ? { id, role, ownedPaths, instructions, testCommand: subtaskTestCommand }
+      : { id, role, ownedPaths, instructions };
   });
 
   const ids = new Set<string>();

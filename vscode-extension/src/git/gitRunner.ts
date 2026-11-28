@@ -589,3 +589,150 @@ export async function detectTestCommand(
   const profile = await detectProjectTestProfile(repoDir, configuredOverride);
   return profile.defaultCommand;
 }
+
+export interface QuickCompileCheck {
+  command: string;
+  cwd: string;
+  ecosystem: string;
+}
+
+/**
+ * Walks up from a changed file's directory to `rootDir` to find the nearest ancestor containing
+ * any of the specified marker filenames (e.g. `tsconfig.json`, `pom.xml`, `Cargo.toml`, `go.mod`).
+ */
+async function findNearestProjectDir(
+  rootDir: string,
+  relFile: string,
+  markerFiles: string[]
+): Promise<string | null> {
+  const resolvedRoot = path.resolve(rootDir);
+  let dir = path.dirname(path.resolve(resolvedRoot, relFile));
+  while (dir.startsWith(resolvedRoot)) {
+    for (const marker of markerFiles) {
+      if (await fileExists(path.join(dir, marker))) {
+        return dir;
+      }
+    }
+    if (dir === resolvedRoot) {
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      break;
+    }
+    dir = parent;
+  }
+  return null;
+}
+
+function quoteShellArg(arg: string): string {
+  return `"${arg.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
+/**
+ * Deterministically selects fast, zero-LLM-token syntax/compile checks for a worker's
+ * changed files inside its worktree (tsc --noEmit, mvn test-compile, cargo check, go build,
+ * py_compile, node --check) to catch typos & import bugs before committing.
+ */
+export async function detectQuickCompileChecks(
+  worktreeDir: string,
+  changedRelFiles: string[]
+): Promise<QuickCompileCheck[]> {
+  const checks: QuickCompileCheck[] = [];
+  const seenKeys = new Set<string>();
+  const resolvedRoot = path.resolve(worktreeDir);
+
+  const existingFiles: string[] = [];
+  for (const rel of changedRelFiles) {
+    if (await fileExists(path.join(resolvedRoot, rel))) {
+      existingFiles.push(rel);
+    }
+  }
+  if (existingFiles.length === 0) {
+    return checks;
+  }
+
+  const addCheck = (check: QuickCompileCheck) => {
+    const key = `${check.cwd}::${check.command}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      checks.push(check);
+    }
+  };
+
+  // TypeScript: tsc --noEmit in nearest tsconfig.json directory
+  for (const rel of existingFiles.filter((f) => /\.(ts|tsx|mts|cts)$/i.test(f))) {
+    const dir = await findNearestProjectDir(resolvedRoot, rel, ['tsconfig.json']);
+    if (dir) {
+      const pm = await detectNodePackageManager(dir);
+      const execPrefix = pm === 'npm' ? 'npx' : pm;
+      addCheck({ command: `${execPrefix} tsc --noEmit`, cwd: dir, ecosystem: 'typescript' });
+    }
+  }
+
+  // Java / Kotlin (Maven or Gradle)
+  for (const rel of existingFiles.filter((f) => /\.(java|kt|kts)$/i.test(f))) {
+    const mavenDir = await findNearestProjectDir(resolvedRoot, rel, ['pom.xml']);
+    if (mavenDir) {
+      const hasWrapper = await fileExists(path.join(mavenDir, 'mvnw'));
+      addCheck({
+        command: hasWrapper ? './mvnw test-compile -q' : 'mvn test-compile -q',
+        cwd: mavenDir,
+        ecosystem: 'maven',
+      });
+      continue;
+    }
+    const gradleDir = await findNearestProjectDir(resolvedRoot, rel, [
+      'build.gradle',
+      'build.gradle.kts',
+    ]);
+    if (gradleDir) {
+      const hasWrapper = await fileExists(path.join(gradleDir, 'gradlew'));
+      addCheck({
+        command: hasWrapper ? './gradlew testClasses -q' : 'gradle testClasses -q',
+        cwd: gradleDir,
+        ecosystem: 'gradle',
+      });
+    }
+  }
+
+  // Rust: cargo check
+  for (const rel of existingFiles.filter((f) => /\.rs$/i.test(f))) {
+    const dir = await findNearestProjectDir(resolvedRoot, rel, ['Cargo.toml']);
+    if (dir) {
+      addCheck({ command: 'cargo check', cwd: dir, ecosystem: 'rust' });
+    }
+  }
+
+  // Go: go build ./...
+  for (const rel of existingFiles.filter((f) => /\.go$/i.test(f))) {
+    const dir = await findNearestProjectDir(resolvedRoot, rel, ['go.mod']);
+    if (dir) {
+      addCheck({ command: 'go build ./...', cwd: dir, ecosystem: 'go' });
+    }
+  }
+
+  // Python: fast syntax check via py_compile
+  const pyFiles = existingFiles.filter((f) => /\.py$/i.test(f));
+  if (pyFiles.length > 0) {
+    addCheck({
+      command: `python3 -m py_compile ${pyFiles.map(quoteShellArg).join(' ')}`,
+      cwd: resolvedRoot,
+      ecosystem: 'python',
+    });
+  }
+
+  // JavaScript / ESM: fast syntax check via node --check
+  const jsFiles = existingFiles.filter((f) => /\.(mjs|cjs|js)$/i.test(f));
+  if (jsFiles.length > 0) {
+    for (const jsFile of jsFiles) {
+      addCheck({
+        command: `node --check ${quoteShellArg(jsFile)}`,
+        cwd: resolvedRoot,
+        ecosystem: 'javascript',
+      });
+    }
+  }
+
+  return checks;
+}

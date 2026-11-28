@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { extractCodeSignatures } from '../models/contextCompactor';
 import type { AgentToolDefinition } from '../types';
 import { resolveSafePath } from './pathGuard';
 
@@ -44,6 +45,87 @@ async function walkFiles(
   }
   await visit(baseDir);
   return results;
+}
+
+const SYMBOL_MAP_EXTS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.py',
+  '.java',
+  '.kt',
+  '.kts',
+  '.go',
+  '.rs',
+  '.cs',
+]);
+
+/**
+ * Deterministically builds a compact 0-LLM-token workspace file tree and top-level symbol digest
+ * (reusing `extractCodeSignatures`) to pre-inject into Planner Round 1 and eliminate redundant
+ * `list_files` / `search_text` discovery rounds.
+ */
+export async function buildWorkspaceRepoMap(
+  workspaceRoot: string,
+  options?: { maxFiles?: number; maxChars?: number; maxSignaturesPerFile?: number }
+): Promise<string> {
+  const root = path.resolve(workspaceRoot);
+  const maxFiles = options?.maxFiles ?? 200;
+  const maxChars = options?.maxChars ?? 6_500;
+  const maxSigsPerFile = options?.maxSignaturesPerFile ?? 6;
+
+  let files: string[];
+  try {
+    files = await walkFiles(root, root, maxFiles);
+  } catch {
+    return '';
+  }
+
+  if (files.length === 0) {
+    return '(empty workspace)';
+  }
+
+  const lines: string[] = [];
+  let currentChars = 0;
+  let includedCount = 0;
+
+  for (const relFile of files) {
+    const ext = path.extname(relFile).toLowerCase();
+    let entryLine = `- ${relFile}`;
+
+    if (SYMBOL_MAP_EXTS.has(ext) && currentChars < maxChars * 0.82) {
+      try {
+        const full = path.join(root, relFile);
+        const stat = await fs.stat(full);
+        if (stat.size <= 120_000) {
+          const content = await fs.readFile(full, 'utf8');
+          const sigs = extractCodeSignatures(content, maxSigsPerFile);
+          if (sigs.length > 0) {
+            entryLine = `- ${relFile} | ${sigs.join('; ')}`;
+          }
+        }
+      } catch {
+        // ignore unreadable files
+      }
+    }
+
+    if (currentChars + entryLine.length + 1 > maxChars) {
+      const remaining = files.length - includedCount;
+      lines.push(`... (+${remaining} more file(s); use list_files or search_text for deeper inspection)`);
+      break;
+    }
+
+    lines.push(entryLine);
+    currentChars += entryLine.length + 1;
+    includedCount += 1;
+  }
+
+  return lines.join('\n');
 }
 
 /**

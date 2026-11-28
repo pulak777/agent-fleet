@@ -77,13 +77,20 @@ export function matchesOwnedPath(relPosixPath: string, ownedPattern: string): bo
   return regex.test(normFile);
 }
 
+export function isPathOwnedByWorker(relPath: string, ownedPaths: string[]): boolean {
+  if (ownedPaths.length === 0) {
+    return true;
+  }
+  const norm = normalizePosixPath(relPath);
+  return ownedPaths.some((pattern) => matchesOwnedPath(norm, pattern));
+}
+
 export function assertOwnedByWorker(relPath: string, ownedPaths: string[]): void {
   if (ownedPaths.length === 0) {
     return;
   }
   const norm = normalizePosixPath(relPath);
-  const allowed = ownedPaths.some((pattern) => matchesOwnedPath(norm, pattern));
-  if (!allowed) {
+  if (!isPathOwnedByWorker(norm, ownedPaths)) {
     throw new Error(
       `File ownership violation: "${norm}" is outside this worker's allowed paths [${ownedPaths.join(', ')}].`
     );

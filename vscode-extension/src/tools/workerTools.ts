@@ -1,8 +1,19 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { IGNORED_COMMIT_PATHSPECS, runGit, runShellCommand } from '../git/gitRunner';
+import {
+  detectQuickCompileChecks,
+  IGNORED_COMMIT_PATHSPECS,
+  runGit,
+  runShellCommand,
+} from '../git/gitRunner';
+import { withWorktreeCommitLock } from '../git/worktreeManager';
 import type { AgentToolDefinition } from '../types';
-import { assertOwnedByWorker, resolveSafePath } from './pathGuard';
+import {
+  assertOwnedByWorker,
+  isPathOwnedByWorker,
+  normalizePosixPath,
+  resolveSafePath,
+} from './pathGuard';
 
 const SKIPPED_DIRS = new Set(['.git', '__pycache__', '.pytest_cache', 'node_modules', 'target', 'build', 'dist']);
 
@@ -36,11 +47,54 @@ export interface WorkerToolsOptions {
   branchName: string;
   ownedPaths: string[];
   testTimeoutMs: number;
+  onCommitted?: () => void;
 }
 
 /**
- * File I/O, test runner, and git commit tools locked to a single worker's isolated Git worktree
- * and strictly enforced against its declared `ownedPaths`.
+ * Parses `git status --porcelain -uall` output to extract relative POSIX paths of modified,
+ * added, untracked, or deleted files.
+ */
+function parsePorcelainPaths(stdout: string): string[] {
+  const paths: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine.length < 4) {
+      continue;
+    }
+    let filePart = rawLine.slice(3).trim();
+    const arrowIdx = filePart.indexOf(' -> ');
+    if (arrowIdx >= 0) {
+      filePart = filePart.slice(arrowIdx + 4).trim();
+    }
+    if (filePart.startsWith('"') && filePart.endsWith('"')) {
+      filePart = filePart.slice(1, -1);
+    }
+    const norm = normalizePosixPath(filePart);
+    if (norm) {
+      paths.push(norm);
+    }
+  }
+  return Array.from(new Set(paths));
+}
+
+function isIgnoredArtifactPath(relPath: string): boolean {
+  const norm = normalizePosixPath(relPath);
+  return (
+    norm === '.DS_Store' ||
+    norm.endsWith('/.DS_Store') ||
+    norm.includes('__pycache__/') ||
+    norm.startsWith('__pycache__/') ||
+    norm.endsWith('.pyc') ||
+    norm.endsWith('.pyo') ||
+    norm.includes('.pytest_cache/') ||
+    norm.startsWith('.pytest_cache/') ||
+    norm.includes('node_modules/') ||
+    norm.startsWith('node_modules/')
+  );
+}
+
+/**
+ * File I/O, surgical edit, test runner, and git commit tools locked to the session's
+ * Git worktree and strictly enforced against this worker's declared `ownedPaths`.
  */
 export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinition[] {
   const root = path.resolve(options.worktreeDir);
@@ -48,7 +102,8 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
   return [
     {
       name: 'write_file',
-      description: 'Write UTF-8 content to a file inside this worker’s isolated Git worktree.',
+      description:
+        'Create a new file or replace the entire contents of an existing file inside this worker’s owned paths. Prefer `edit_file` for small targeted edits to existing files.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -66,6 +121,78 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
           await fs.mkdir(path.dirname(target), { recursive: true });
           await fs.writeFile(target, content, 'utf8');
           return { status: 'success', path: relPath };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    },
+    {
+      name: 'edit_file',
+      description:
+        'Surgically replace an exact target substring in an existing file inside this worker’s owned paths. Much faster and cheaper than write_file for targeted fixes.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          rel_path: { type: 'string', description: 'Relative path to an existing file inside the worktree.' },
+          target: {
+            type: 'string',
+            description:
+              'Exact existing text block to replace (include enough surrounding context lines so it matches uniquely).',
+          },
+          replacement: {
+            type: 'string',
+            description: 'Replacement text (may be empty string to delete the target block).',
+          },
+        },
+        required: ['rel_path', 'target', 'replacement'],
+      },
+      execute: async (input) => {
+        try {
+          const relPath = String(input.rel_path ?? '');
+          const targetText = String(input.target ?? '');
+          const replacement = String(input.replacement ?? '');
+          if (!targetText) {
+            return { status: 'error', message: 'target must be a non-empty string.' };
+          }
+          const targetPath = resolveSafePath(root, relPath);
+          assertOwnedByWorker(relPath, options.ownedPaths);
+          const original = await fs.readFile(targetPath, 'utf8');
+
+          const firstIdx = original.indexOf(targetText);
+          if (firstIdx === -1) {
+            return {
+              status: 'error',
+              message: `Target text not found in "${relPath}". Call read_file to inspect exact contents and whitespace.`,
+            };
+          }
+          const secondIdx = original.indexOf(targetText, firstIdx + 1);
+          if (secondIdx !== -1) {
+            let count = 2;
+            let pos = secondIdx + 1;
+            while ((pos = original.indexOf(targetText, pos)) !== -1) {
+              count += 1;
+              pos += 1;
+            }
+            return {
+              status: 'error',
+              message: `Target text matched ${count} occurrences in "${relPath}". Provide more surrounding context lines to uniquely identify the edit.`,
+            };
+          }
+
+          const updated =
+            original.slice(0, firstIdx) + replacement + original.slice(firstIdx + targetText.length);
+          await fs.writeFile(targetPath, updated, 'utf8');
+
+          const oldLines = targetText.split(/\r?\n/).length;
+          const newLines = replacement ? replacement.split(/\r?\n/).length : 0;
+          const totalLines = updated.split(/\r?\n/).length;
+          return {
+            status: 'success',
+            path: relPath,
+            removedLines: oldLines,
+            addedLines: newLines,
+            totalLines,
+          };
         } catch (err) {
           return { status: 'error', message: err instanceof Error ? err.message : String(err) };
         }
@@ -154,7 +281,8 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
     },
     {
       name: 'commit_worktree',
-      description: 'Stage and commit all non-cache changes on this worker’s Git branch.',
+      description:
+        'Run a fast pre-commit syntax/compile check on your owned changed files, then stage and commit them onto the session Git branch.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -165,34 +293,88 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
       execute: async (input) => {
         const commitMsg =
           String(input.message ?? '').trim() || `chore(${options.branchName}): update files`;
+        const skipCompileCheck = Boolean(input._skipCompileCheck);
 
-        const addRes = await runGit(root, ['add', '-A', '--', '.', ...IGNORED_COMMIT_PATHSPECS]);
-        if (addRes.returncode !== 0) {
+        return withWorktreeCommitLock(root, async () => {
+          const statusRes = await runGit(root, ['status', '--porcelain', '-uall']);
+          if (statusRes.returncode !== 0) {
+            return {
+              status: 'error',
+              branch: options.branchName,
+              output: (statusRes.stdout + statusRes.stderr).trim(),
+            };
+          }
+
+          const allChanged = parsePorcelainPaths(statusRes.stdout).filter(
+            (p) => !isIgnoredArtifactPath(p)
+          );
+          const ownedChanged = allChanged.filter((p) =>
+            isPathOwnedByWorker(p, options.ownedPaths)
+          );
+
+          if (ownedChanged.length === 0) {
+            return { status: 'no_changes', branch: options.branchName };
+          }
+
+          // Deterministic 0-LLM-token pre-commit compile/syntax check
+          if (!skipCompileCheck) {
+            const checks = await detectQuickCompileChecks(root, ownedChanged);
+            for (const check of checks) {
+              const checkTimeout = Math.min(options.testTimeoutMs, 60_000);
+              const res = await runShellCommand(check.command, check.cwd, checkTimeout);
+              if (res.status !== 'passed') {
+                const combined = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+                return {
+                  status: 'compile_error',
+                  branch: options.branchName,
+                  command: check.command,
+                  ecosystem: check.ecosystem,
+                  output: combined.slice(-2500),
+                  message: `Pre-commit ${check.ecosystem} check (\`${check.command}\`) failed. Fix the syntax/compile errors in your owned files and call commit_worktree again.`,
+                };
+              }
+            }
+          }
+
+          // Stage ONLY this worker's owned changed paths so parallel workers never stage each other's files
+          const addRes = await runGit(root, [
+            'add',
+            '-A',
+            '--',
+            ...ownedChanged,
+            ...IGNORED_COMMIT_PATHSPECS,
+          ]);
+          if (addRes.returncode !== 0) {
+            return {
+              status: 'error',
+              branch: options.branchName,
+              output: (addRes.stdout + addRes.stderr).trim(),
+            };
+          }
+
+          const diffCheck = await runGit(root, ['diff', '--cached', '--stat']);
+          if (diffCheck.returncode !== 0) {
+            return {
+              status: 'error',
+              branch: options.branchName,
+              output: (diffCheck.stdout + diffCheck.stderr).trim(),
+            };
+          }
+          if (!diffCheck.stdout.trim()) {
+            return { status: 'no_changes', branch: options.branchName };
+          }
+
+          const commitRes = await runGit(root, ['commit', '-m', commitMsg]);
+          if (commitRes.returncode === 0) {
+            options.onCommitted?.();
+          }
           return {
-            status: 'error',
+            status: commitRes.returncode === 0 ? 'committed' : 'error',
             branch: options.branchName,
-            output: (addRes.stdout + addRes.stderr).trim(),
+            committedFiles: ownedChanged,
+            output: (commitRes.stdout + commitRes.stderr).trim(),
           };
-        }
-
-        const diffCheck = await runGit(root, ['diff', '--cached', '--stat']);
-        if (diffCheck.returncode !== 0) {
-          return {
-            status: 'error',
-            branch: options.branchName,
-            output: (diffCheck.stdout + diffCheck.stderr).trim(),
-          };
-        }
-        if (!diffCheck.stdout.trim()) {
-          return { status: 'no_changes', branch: options.branchName };
-        }
-
-        const commitRes = await runGit(root, ['commit', '-m', commitMsg]);
-        return {
-          status: commitRes.returncode === 0 ? 'committed' : 'error',
-          branch: options.branchName,
-          output: (commitRes.stdout + commitRes.stderr).trim(),
-        };
+        });
       },
     },
   ];
