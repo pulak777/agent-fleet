@@ -7,6 +7,18 @@ import type {
   ModelDescriptor,
   ModelRole,
 } from '../types';
+import {
+  compactConversationState,
+  estimateTextTokens,
+  estimateToolSchemaTokens,
+  getToolResultCharLimit,
+  isRecoverableContextError,
+  shapeToolResultForContext,
+  summarizeToolCallForLedger,
+  type CompactableToolCall,
+  type ConversationTurn,
+  type LedgerEntry,
+} from './contextCompactor';
 import { classifyModelTier, selectDefaultModelForRole } from './modelRegistry';
 
 export class VsCodeModelCatalog {
@@ -79,116 +91,67 @@ function toCancellationToken(signal?: AbortSignal): {
   };
 }
 
-async function estimateMessageTokens(
-  model: vscode.LanguageModelChat,
-  msg: vscode.LanguageModelChatMessage,
-  token: vscode.CancellationToken
-): Promise<number> {
-  try {
-    return await model.countTokens(msg, token);
-  } catch {
-    const raw = msg.content
-      .map((part) => {
-        if (part instanceof vscode.LanguageModelTextPart) {
-          return part.value;
-        }
-        if (part instanceof vscode.LanguageModelToolCallPart) {
-          return JSON.stringify(part.input ?? {});
-        }
-        if (part instanceof vscode.LanguageModelToolResultPart) {
-          return part.content
-            .map((c) => (c instanceof vscode.LanguageModelTextPart ? c.value : ''))
-            .join('');
-        }
-        return '';
-      })
-      .join('');
-    return Math.ceil(raw.length / 4);
-  }
-}
-
 /**
- * Compacts older tool-result messages in-place when conversation history approaches `model.maxInputTokens`
- * (e.g. GPT-4o mini's 12,078 token limit in vscode.lm), preventing 400 Bad Request context-overflow errors
- * while preserving the initial task prompt and the most recent tool exchanges.
+ * Reconstructs strictly protocol-compliant `vscode.LanguageModelChatMessage[]` from
+ * compacted state:
+ *   [User(basePrompt + workingMemory + optional finalNote),
+ *    Assistant(toolCalls), User(toolResults), ...]
+ * Guarantees zero orphaned tool_call_ids, zero consecutive User messages, and zero dangling
+ * tool_call history when `tools` is omitted on the final round.
  */
-async function compactMessagesToBudget(
-  model: vscode.LanguageModelChat,
-  messages: vscode.LanguageModelChatMessage[],
-  token: vscode.CancellationToken,
-  onDebugLog?: (source: string, message: string) => void,
-  role = 'worker'
-): Promise<number> {
-  const maxInput = model.maxInputTokens > 0 ? model.maxInputTokens : 32_000;
-  // Reserve headroom for tool definitions JSON schema and response generation
-  const targetBudget = Math.max(2000, Math.floor(maxInput * 0.72));
+function buildChatMessages(params: {
+  basePromptText: string;
+  workingMemoryBlock: string;
+  turns: ConversationTurn[];
+  rawCallParts: Map<string, vscode.LanguageModelToolCallPart>;
+  finalInstruction?: string;
+}): vscode.LanguageModelChatMessage[] {
+  const { basePromptText, workingMemoryBlock, turns, rawCallParts, finalInstruction } = params;
 
-  const measureAll = async (): Promise<number> => {
-    let sum = 0;
-    for (const m of messages) {
-      sum += await estimateMessageTokens(model, m, token);
+  const userHeaderParts = [basePromptText];
+  if (workingMemoryBlock) {
+    userHeaderParts.push(workingMemoryBlock);
+  }
+  if (finalInstruction) {
+    userHeaderParts.push(finalInstruction);
+  }
+
+  const messages: vscode.LanguageModelChatMessage[] = [
+    vscode.LanguageModelChatMessage.User(userHeaderParts.join('\n\n')),
+  ];
+
+  for (const turn of turns) {
+    const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> =
+      [];
+    if (turn.assistantText) {
+      assistantParts.push(new vscode.LanguageModelTextPart(turn.assistantText));
     }
-    return sum;
-  };
+    const resultParts: vscode.LanguageModelToolResultPart[] = [];
 
-  let total = await measureAll();
-  if (total <= targetBudget) {
-    return total;
-  }
-
-  // Pass 1: Truncate large tool-result payloads in older turns (keep initial prompt [0] and latest 2 messages intact)
-  const protectedTailStart = Math.max(1, messages.length - 2);
-  let compactedAny = false;
-  for (let i = 1; i < protectedTailStart && total > targetBudget; i++) {
-    const msg = messages[i];
-    const hasToolResults = msg.content.some((p) => p instanceof vscode.LanguageModelToolResultPart);
-    if (!hasToolResults) {
-      continue;
+    for (const call of turn.toolCalls) {
+      const rawPart =
+        rawCallParts.get(call.callId) ??
+        new vscode.LanguageModelToolCallPart(call.callId, call.name, call.input);
+      assistantParts.push(rawPart);
+      resultParts.push(
+        new vscode.LanguageModelToolResultPart(call.callId, [
+          new vscode.LanguageModelTextPart(call.resultText),
+        ])
+      );
     }
-    const shrunkParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolResultPart> = [];
-    for (const part of msg.content) {
-      if (part instanceof vscode.LanguageModelToolResultPart) {
-        const text = part.content
-          .map((c) => (c instanceof vscode.LanguageModelTextPart ? c.value : ''))
-          .join('');
-        if (text.length > 260) {
-          compactedAny = true;
-          shrunkParts.push(
-            new vscode.LanguageModelToolResultPart(part.callId, [
-              new vscode.LanguageModelTextPart(
-                `${text.slice(0, 220)}... [compacted earlier tool output to stay within ${maxInput} token limit]`
-              ),
-            ])
-          );
-        } else {
-          shrunkParts.push(part);
-        }
-      } else if (part instanceof vscode.LanguageModelTextPart) {
-        shrunkParts.push(part);
-      }
+
+    if (assistantParts.length > 0 && resultParts.length > 0) {
+      messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts));
+      messages.push(vscode.LanguageModelChatMessage.User(resultParts));
     }
-    messages[i] = vscode.LanguageModelChatMessage.User(shrunkParts);
-    total = await measureAll();
   }
 
-  // Pass 2: If still over budget, drop oldest assistant+tool-result pairs (always keeping index 0 and latest pair)
-  while (total > targetBudget && messages.length > 3) {
-    messages.splice(1, 2);
-    compactedAny = true;
-    total = await measureAll();
-  }
-
-  if (compactedAny) {
-    onDebugLog?.(
-      `LM:${role}`,
-      `Compacted message history to ~${total} tokens (budget ${targetBudget} / maxInput ${maxInput}).`
-    );
-  }
-  return total;
+  return messages;
 }
 
 /**
- * Executes chat completions and native tool-calling loops strictly through `vscode.lm`.
+ * Executes chat completions and native tool-calling loops strictly through `vscode.lm`,
+ * with proactive signature-preserving Working Memory compaction and reactive 400 recovery.
  */
 export class VsCodeLmClient implements LmClient {
   constructor(
@@ -200,19 +163,12 @@ export class VsCodeLmClient implements LmClient {
   async sendRequest(options: LmRequestOptions): Promise<LmResponse> {
     const configuredId = options.modelId || this.getConfiguredModelId(options.role);
     const model = await this.catalog.resolveChatModel(options.role, configuredId);
+    const maxInputTokens = model.maxInputTokens > 0 ? model.maxInputTokens : 32_000;
+
     this.onDebugLog?.(
       `LM:${options.role}`,
-      `Resolved model "${model.name}" (id=${model.id}, family=${model.family}, maxInput=${model.maxInputTokens})`
+      `Resolved model "${model.name}" (id=${model.id}, family=${model.family}, maxInput=${maxInputTokens})`
     );
-
-    const maxToolResultChars =
-      model.maxInputTokens > 0 && model.maxInputTokens <= 16_000 ? 4_500 : 14_000;
-
-    const messages: vscode.LanguageModelChatMessage[] = [
-      vscode.LanguageModelChatMessage.User(
-        `[SYSTEM INSTRUCTIONS]\n${options.systemPrompt}\n\n[USER TASK]\n${options.userPrompt}`
-      ),
-    ];
 
     const toolMap = new Map<string, AgentToolDefinition>();
     const lmTools: vscode.LanguageModelChatTool[] | undefined = options.tools?.length
@@ -225,6 +181,20 @@ export class VsCodeLmClient implements LmClient {
           };
         })
       : undefined;
+
+    const toolSchemaTokens = estimateToolSchemaTokens(
+      options.tools?.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      }))
+    );
+    const maxToolResultChars = getToolResultCharLimit(maxInputTokens);
+
+    let basePromptText = `[SYSTEM INSTRUCTIONS]\n${options.systemPrompt}\n\n[USER TASK]\n${options.userPrompt}`;
+    let ledger: LedgerEntry[] = [];
+    let turns: ConversationTurn[] = [];
+    const rawCallParts = new Map<string, vscode.LanguageModelToolCallPart>();
 
     const maxToolRounds = options.maxToolRounds ?? 15;
     let totalInputTokens = 0;
@@ -240,46 +210,97 @@ export class VsCodeLmClient implements LmClient {
         }
 
         const isFinalRound = round === maxToolRounds;
-        const requestOptions: vscode.LanguageModelChatRequestOptions =
-          lmTools && !isFinalRound
-            ? {
-                tools: lmTools,
-                toolMode: vscode.LanguageModelChatToolMode.Auto,
-              }
-            : {};
+        const allowToolsThisRound = Boolean(lmTools && !isFinalRound);
+        const requestOptions: vscode.LanguageModelChatRequestOptions = allowToolsThisRound
+          ? {
+              tools: lmTools,
+              toolMode: vscode.LanguageModelChatToolMode.Auto,
+            }
+          : {};
 
+        let finalInstruction: string | undefined;
         if (isFinalRound && lmTools) {
           this.onDebugLog?.(
             `LM:${options.role}`,
-            `Reached max tool rounds (${maxToolRounds}); requesting final text response without tools.`
+            `Reached max tool rounds (${maxToolRounds}); folding tool history into working memory for final response.`
           );
-          messages.push(
-            vscode.LanguageModelChatMessage.User(
-              'You have reached the tool call limit. Do not call any more tools. Produce your final required response now based on what you have already inspected.'
-            )
-          );
+          finalInstruction =
+            '[FINAL ROUND] You have reached the tool call limit. Do not call any more tools. Produce your final required response now based on the Completed Earlier Steps in Working Memory.';
         }
 
-        const roundInputTokens = await compactMessagesToBudget(
-          model,
-          messages,
-          source.token,
-          this.onDebugLog,
-          options.role
-        );
-        totalInputTokens += roundInputTokens;
-
-        const response = await model.sendRequest(messages, requestOptions, source.token);
-
+        // On final round (tools omitted), fold all raw tool turns into Working Memory so no provider rejects tool_calls without `tools`
+        let baseAggressiveness: 0 | 1 | 2 = isFinalRound && lmTools ? 2 : 0;
         let roundText = '';
-        const toolCalls: vscode.LanguageModelToolCallPart[] = [];
+        let toolCalls: vscode.LanguageModelToolCallPart[] = [];
 
-        for await (const part of response.stream) {
-          if (part instanceof vscode.LanguageModelTextPart) {
-            roundText += part.value;
-            options.onTextChunk?.(part.value);
-          } else if (part instanceof vscode.LanguageModelToolCallPart) {
-            toolCalls.push(part);
+        // Up to 3 attempts per round: proactive compaction (0), aggressive retry (1), emergency ledger-only retry (2)
+        for (let attempt = 0; attempt <= 2; attempt++) {
+          const level = Math.min(2, baseAggressiveness + attempt) as 0 | 1 | 2;
+          const compacted = compactConversationState({
+            basePromptText,
+            ledger,
+            turns,
+            maxInputTokens,
+            toolSchemaTokens: allowToolsThisRound ? toolSchemaTokens : 0,
+            aggressiveness: level,
+          });
+
+          basePromptText = compacted.basePromptText;
+          ledger = compacted.ledger;
+          turns = compacted.turns;
+
+          if (compacted.didCompact) {
+            this.onDebugLog?.(
+              `LM:${options.role}`,
+              `Compacted context (level ${level}): evicted ${compacted.evictedTurns} turn(s), kept ${turns.length} turn(s) + ${ledger.length} ledger item(s), est ~${compacted.estimatedTokens}/${compacted.targetBudget} tokens (maxInput=${maxInputTokens}).`
+            );
+          }
+
+          const messages = buildChatMessages({
+            basePromptText,
+            workingMemoryBlock: compacted.workingMemoryBlock,
+            turns,
+            rawCallParts,
+            finalInstruction,
+          });
+
+          // Estimate input tokens taking max(provider countTokens, conservative heuristic)
+          let providerTokens = 0;
+          for (const msg of messages) {
+            try {
+              providerTokens += await model.countTokens(msg, source.token);
+            } catch {
+              // ignore provider token count errors
+            }
+          }
+          const roundTokens = Math.max(providerTokens, compacted.estimatedTokens);
+
+          try {
+            const response = await model.sendRequest(messages, requestOptions, source.token);
+
+            roundText = '';
+            toolCalls = [];
+            for await (const part of response.stream) {
+              if (part instanceof vscode.LanguageModelTextPart) {
+                roundText += part.value;
+                options.onTextChunk?.(part.value);
+              } else if (part instanceof vscode.LanguageModelToolCallPart) {
+                toolCalls.push(part);
+              }
+            }
+
+            totalInputTokens += roundTokens;
+            break;
+          } catch (err) {
+            if (source.token.isCancellationRequested || attempt === 2 || !isRecoverableContextError(err)) {
+              throw err;
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            this.onDebugLog?.(
+              `LM:${options.role}`,
+              `Recoverable context/400 error on round ${round + 1} (${errMsg}; est ~${roundTokens} tokens, ${turns.length} active turn(s)). Retrying with compaction level ${Math.min(2, level + 1)}...`
+            );
+            baseAggressiveness = Math.min(2, level + 1) as 0 | 1 | 2;
           }
         }
 
@@ -287,7 +308,7 @@ export class VsCodeLmClient implements LmClient {
           try {
             totalOutputTokens += await model.countTokens(roundText, source.token);
           } catch {
-            totalOutputTokens += Math.ceil(roundText.length / 4);
+            totalOutputTokens += estimateTextTokens(roundText);
           }
           finalText = roundText;
         }
@@ -301,17 +322,10 @@ export class VsCodeLmClient implements LmClient {
           break;
         }
 
-        // Append assistant message with text + tool calls
-        const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = [];
-        if (roundText) {
-          assistantParts.push(new vscode.LanguageModelTextPart(roundText));
-        }
-        assistantParts.push(...toolCalls);
-        messages.push(vscode.LanguageModelChatMessage.Assistant(assistantParts));
-
-        // Execute requested tools and append results (capped to fit model context budget)
-        const resultParts: vscode.LanguageModelToolResultPart[] = [];
+        // Execute requested tools and record an atomic ConversationTurn
+        const executedCalls: CompactableToolCall[] = [];
         for (const call of toolCalls) {
+          rawCallParts.set(call.callId, call);
           const tool = toolMap.get(call.name);
           const inputObj =
             call.input && typeof call.input === 'object'
@@ -334,19 +348,24 @@ export class VsCodeLmClient implements LmClient {
             }
           }
 
-          let serialized = JSON.stringify(output);
-          if (serialized.length > maxToolResultChars) {
-            serialized = `${serialized.slice(0, maxToolResultChars)}... [truncated to fit model context window]`;
-          }
+          const { summaryLine, priority } = summarizeToolCallForLedger(call.name, inputObj, output);
+          const shapedResult = shapeToolResultForContext(call.name, output, maxToolResultChars);
 
-          resultParts.push(
-            new vscode.LanguageModelToolResultPart(call.callId, [
-              new vscode.LanguageModelTextPart(serialized),
-            ])
-          );
+          executedCalls.push({
+            callId: call.callId,
+            name: call.name,
+            input: inputObj,
+            resultText: shapedResult,
+            summaryLine,
+            priority,
+          });
         }
 
-        messages.push(vscode.LanguageModelChatMessage.User(resultParts));
+        turns.push({
+          round: round + 1,
+          assistantText: roundText,
+          toolCalls: executedCalls,
+        });
       }
     } finally {
       dispose();

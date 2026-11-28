@@ -121,6 +121,36 @@ export class WorktreeManager {
     };
   }
 
+  /**
+   * Replaces ephemeral worker worktrees when mid-loop plan refinement changes the worker set
+   * (e.g. adding, removing, or renaming workers) while preserving the session's staging worktree.
+   */
+  async replaceWorkerWorktrees(
+    ctx: RunWorktreeContext,
+    newRunId: string,
+    workerIds: string[]
+  ): Promise<RunWorktreeContext> {
+    await this.cleanupWorkers(ctx);
+    const startPoint = ctx.iterationBaseCommit || ctx.baseCommit;
+    const repoHash = this.getRepoHash(ctx.repoDir);
+    const workersRoot = path.join(this.storageRootDir, 'worktrees', repoHash, newRunId);
+    await fs.mkdir(workersRoot, { recursive: true });
+
+    const workers: WorkerWorktreeHandle[] = [];
+    for (const workerId of workerIds) {
+      const safeId = workerId.replace(/[^a-zA-Z0-9_-]/g, '-');
+      const branch = `agent/fleet-${newRunId}-${safeId}`;
+      const worktreePath = path.join(workersRoot, safeId);
+      await this.addWorktree(ctx.repoDir, worktreePath, branch, startPoint);
+      workers.push({ workerId, branch, worktreePath });
+    }
+
+    return {
+      ...ctx,
+      workers,
+    };
+  }
+
   private async addWorktree(
     repoDir: string,
     worktreePath: string,

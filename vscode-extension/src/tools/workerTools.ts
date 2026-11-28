@@ -73,11 +73,14 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
     },
     {
       name: 'read_file',
-      description: 'Read a UTF-8 text file inside this worker’s isolated Git worktree.',
+      description:
+        'Read a UTF-8 text file inside this worker’s isolated Git worktree. Optionally pass start_line and end_line (1-based) to read a targeted slice of a large file.',
       inputSchema: {
         type: 'object',
         properties: {
           rel_path: { type: 'string', description: 'Relative path inside the worktree.' },
+          start_line: { type: 'number', description: 'Optional 1-based start line.' },
+          end_line: { type: 'number', description: 'Optional 1-based inclusive end line.' },
         },
         required: ['rel_path'],
       },
@@ -86,9 +89,25 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
           const relPath = String(input.rel_path ?? '');
           const target = resolveSafePath(root, relPath);
           const raw = await fs.readFile(target, 'utf8');
+          const allLines = raw.split(/\r?\n/);
+          const totalLines = allLines.length;
+
+          const startLine =
+            typeof input.start_line === 'number' && Number.isFinite(input.start_line)
+              ? Math.max(1, Math.floor(input.start_line))
+              : 1;
+          const endLine =
+            typeof input.end_line === 'number' && Number.isFinite(input.end_line)
+              ? Math.min(totalLines, Math.max(startLine, Math.floor(input.end_line)))
+              : totalLines;
+
+          const sliced =
+            startLine > 1 || endLine < totalLines
+              ? allLines.slice(startLine - 1, endLine).join('\n')
+              : raw;
           const content =
-            raw.length > 12_000 ? `${raw.slice(0, 12_000)}\n... [truncated]` : raw;
-          return { status: 'success', content };
+            sliced.length > 10_000 ? `${sliced.slice(0, 10_000)}\n... [truncated]` : sliced;
+          return { status: 'success', totalLines, startLine, endLine, content };
         } catch (err) {
           return { status: 'error', message: err instanceof Error ? err.message : String(err) };
         }

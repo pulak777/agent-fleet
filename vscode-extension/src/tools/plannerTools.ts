@@ -82,11 +82,14 @@ export function makePlannerTools(workspaceRoot: string): AgentToolDefinition[] {
     },
     {
       name: 'read_file',
-      description: 'Read a UTF-8 text file inside the workspace repository.',
+      description:
+        'Read a UTF-8 text file inside the workspace repository. Optionally pass start_line and end_line (1-based) to read a targeted slice.',
       inputSchema: {
         type: 'object',
         properties: {
           rel_path: { type: 'string', description: 'Relative path to the file.' },
+          start_line: { type: 'number', description: 'Optional 1-based start line.' },
+          end_line: { type: 'number', description: 'Optional 1-based inclusive end line.' },
         },
         required: ['rel_path'],
       },
@@ -94,9 +97,24 @@ export function makePlannerTools(workspaceRoot: string): AgentToolDefinition[] {
         try {
           const relPath = String(input.rel_path ?? '');
           const target = resolveSafePath(root, relPath);
-          const content = await fs.readFile(target, 'utf8');
-          const truncated = content.length > 20_000 ? `${content.slice(0, 20_000)}\n... [truncated]` : content;
-          return { status: 'success', content: truncated };
+          const raw = await fs.readFile(target, 'utf8');
+          const allLines = raw.split(/\r?\n/);
+          const totalLines = allLines.length;
+          const startLine =
+            typeof input.start_line === 'number' && Number.isFinite(input.start_line)
+              ? Math.max(1, Math.floor(input.start_line))
+              : 1;
+          const endLine =
+            typeof input.end_line === 'number' && Number.isFinite(input.end_line)
+              ? Math.min(totalLines, Math.max(startLine, Math.floor(input.end_line)))
+              : totalLines;
+          const sliced =
+            startLine > 1 || endLine < totalLines
+              ? allLines.slice(startLine - 1, endLine).join('\n')
+              : raw;
+          const truncated =
+            sliced.length > 14_000 ? `${sliced.slice(0, 14_000)}\n... [truncated]` : sliced;
+          return { status: 'success', totalLines, startLine, endLine, content: truncated };
         } catch (err) {
           return { status: 'error', message: err instanceof Error ? err.message : String(err) };
         }

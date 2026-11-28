@@ -37,6 +37,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
   it('runs High Planner -> 2 Low Parallel Workers -> Deterministic Gate -> High Evaluator reject/fix/approve while keeping main working tree untouched', async () => {
     let plannerCalls = 0;
     let evaluatorCalls = 0;
+    let sawEvalReportInPlannerRefine = false;
     const workerCallsById: Record<string, number> = {};
 
     const mockLmClient: LmClient = {
@@ -44,6 +45,10 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         if (options.role === 'planner') {
           expect(options.tier).toBe('high');
           plannerCalls += 1;
+          if (options.userPrompt.includes('# Latest Evaluation Report')) {
+            sawEvalReportInPlannerRefine = true;
+            expect(options.userPrompt).toContain('missing TypeError validation');
+          }
           // Attempt 1 intentionally returns overlapping paths to verify disjoint validation retry
           if (plannerCalls === 1) {
             return {
@@ -205,7 +210,8 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
       settings,
     });
 
-    expect(plannerCalls).toBe(2); // Retried once due to overlapping paths
+    expect(plannerCalls).toBe(3); // Attempt 1 overlapping retry + initial valid plan + post-eval plan refinement before Round 2
+    expect(sawEvalReportInPlannerRefine).toBe(true);
     expect(evaluatorCalls).toBe(2); // Round 1 rejected on pass-review, Round 2 approved
     expect(workerCallsById['worker-impl']).toBe(2); // Re-ran on Round 2 due to targeted feedback
     expect(workerCallsById['worker-test']).toBe(1); // Skipped on Round 2 because it needed no fixes!

@@ -6,7 +6,10 @@ import {
   type RunWorktreeContext,
   type WorktreeManager,
 } from '../git/worktreeManager';
-import { parsePlanFromMarkdown } from '../sessions/markdownArtifacts';
+import {
+  parsePlanFromMarkdown,
+  serializeSingleEvalReportToMarkdown,
+} from '../sessions/markdownArtifacts';
 import {
   deriveSessionTitle,
   InMemoryMetadataStore,
@@ -829,7 +832,8 @@ export class FleetOrchestrator {
     maxRoundsOverride?: number;
   }): Promise<FleetRunState> {
     let { session } = params;
-    const { plan, workspaceRoot, settings, abortController, mode, userFeedback } = params;
+    let activePlan: ExecutionPlan = structuredClone(params.plan);
+    const { workspaceRoot, settings, abortController, mode, userFeedback } = params;
     const maxRounds = params.maxRoundsOverride ?? settings.maxIterations;
 
     const runId = crypto.randomBytes(4).toString('hex');
@@ -843,7 +847,7 @@ export class FleetOrchestrator {
       wtCtx = await this.worktreeManager.createRefinementWorktrees(
         session.worktree,
         runId,
-        plan.subtasks.map((s) => s.id)
+        activePlan.subtasks.map((s) => s.id)
       );
       await this.appendSessionLog(
         session,
@@ -855,7 +859,7 @@ export class FleetOrchestrator {
       wtCtx = await this.worktreeManager.createRunWorktrees(
         workspaceRoot,
         runId,
-        plan.subtasks.map((s) => s.id)
+        activePlan.subtasks.map((s) => s.id)
       );
       await this.appendSessionLog(
         session,
@@ -869,7 +873,7 @@ export class FleetOrchestrator {
     session.runState.baseBranch = wtCtx.baseBranch;
     session.runState.stagingBranch = wtCtx.stagingBranch;
 
-    session.runState.workers = plan.subtasks.map((subtask, idx) => ({
+    session.runState.workers = activePlan.subtasks.map((subtask, idx) => ({
       workerId: subtask.id,
       role: subtask.role,
       branch: wtCtx.workers[idx].branch,
@@ -885,7 +889,7 @@ export class FleetOrchestrator {
     let feedbackByWorker: Record<string, string> = {};
     if (mode === 'refine') {
       const priorFeedback = session.runState.lastVerdict?.feedbackByWorker ?? {};
-      for (const st of plan.subtasks) {
+      for (const st of activePlan.subtasks) {
         const parts: string[] = [];
         if (priorFeedback[st.id]) {
           parts.push(priorFeedback[st.id]);
@@ -914,19 +918,19 @@ export class FleetOrchestrator {
       const hasTargetedFeedback =
         (iteration > 1 || mode === 'refine') && Object.keys(feedbackByWorker).length > 0;
       const assignedSubtasks = hasTargetedFeedback
-        ? plan.subtasks.filter((st) => Boolean(feedbackByWorker[st.id]))
-        : plan.subtasks;
+        ? activePlan.subtasks.filter((st) => Boolean(feedbackByWorker[st.id]))
+        : activePlan.subtasks;
 
       await this.appendSessionLog(
         session,
         'Fleet',
         'low',
-        `Run #${currentRunNumber} · Iteration ${iteration}/${maxRounds}: dispatching ${assignedSubtasks.length}/${plan.subtasks.length} assigned worker(s) (${assignedSubtasks.map((s) => `${s.id} [${s.role}]`).join(', ')})...`
+        `Run #${currentRunNumber} · Iteration ${iteration}/${maxRounds}: dispatching ${assignedSubtasks.length}/${activePlan.subtasks.length} assigned worker(s) (${assignedSubtasks.map((s) => `${s.id} [${s.role}]`).join(', ')})...`
       );
 
       const effectiveWorkerIter = mode === 'refine' && iteration === 1 ? 2 : iteration;
 
-      const workerPromises = plan.subtasks.map(async (subtask, idx) => {
+      const workerPromises = activePlan.subtasks.map(async (subtask, idx) => {
         const wt = wtCtx.workers[idx];
         if (hasTargetedFeedback && !feedbackByWorker[subtask.id]) {
           return;
@@ -942,7 +946,7 @@ export class FleetOrchestrator {
 
         const res = await runWorkerAgent({
           lmClient: this.lmClient,
-          plan,
+          plan: activePlan,
           subtask,
           branch: wt.branch,
           worktreePath: wt.worktreePath,
@@ -989,8 +993,8 @@ export class FleetOrchestrator {
         session,
         'MergeGate',
         'deterministic',
-        plan.testCommand.trim()
-          ? `Merging worker branches into ${wtCtx.stagingBranch} and running \`${plan.testCommand}\`...`
+        activePlan.testCommand.trim()
+          ? `Merging worker branches into ${wtCtx.stagingBranch} and running \`${activePlan.testCommand}\`...`
           : `Merging worker branches into ${wtCtx.stagingBranch} (no test command configured)...`
       );
 
@@ -1002,7 +1006,7 @@ export class FleetOrchestrator {
         ctx: wtCtx,
         worktreeManager: this.worktreeManager,
         iteration,
-        testCommand: plan.testCommand,
+        testCommand: activePlan.testCommand,
         testTimeoutMs,
         failedWorkers,
       });
@@ -1078,7 +1082,7 @@ export class FleetOrchestrator {
       const evalResult = await runEvaluatorAgent({
         lmClient: this.lmClient,
         userPrompt: evalPrompt,
-        plan,
+        plan: activePlan,
         workers: session.runState.workers,
         gateResult,
         roundHistory: session.runState.roundHistory,
@@ -1137,6 +1141,127 @@ export class FleetOrchestrator {
       }
 
       feedbackByWorker = evalResult.verdict.feedbackByWorker;
+
+      // Before launching the next worker iteration, refine the plan using the Evaluation Report
+      if (iteration < maxRounds) {
+        if (abortController.signal.aborted) {
+          throw new Error('Cancelled by user.');
+        }
+
+        session.runState.phase = 'planning';
+        await this.appendSessionLog(
+          session,
+          'Planner',
+          'high',
+          `Refining plan.md from Iteration ${iteration} evaluation report before Iteration ${iteration + 1}...`
+        );
+
+        try {
+          const testProfile = await detectProjectTestProfile(
+            workspaceRoot,
+            settings.testCommand
+          );
+          const evalReportMd = serializeSingleEvalReportToMarkdown(reportRecord);
+          const refinePlannerPrompt = [
+            session.runState.prompt,
+            '',
+            '# Current Execution Plan (Failed Evaluation — Needs Refinement)',
+            JSON.stringify(activePlan, null, 2),
+            '',
+            '# Latest Evaluation Report',
+            evalReportMd,
+            '',
+            '# Refinement Instructions',
+            '- Revise the ExecutionPlan to resolve the root causes, missing requirements, contract mismatches, testCommand issues, or worker failures identified in the Evaluation Report.',
+            '- Keep existing worker `id`s unchanged when their scope remains valid so their isolated worktrees can be reused; adjust `instructions`, `ownedPaths`, `testCommand`, or reallocate workers whenever needed to fix the failure.',
+          ].join('\n');
+
+          const refinedPlannerRes = await runPlannerAgent({
+            lmClient: this.lmClient,
+            workspaceRoot,
+            userPrompt: refinePlannerPrompt,
+            maxWorkers: settings.maxWorkers,
+            detectedTestCommand: testProfile.defaultCommand,
+            detectedRunners: testProfile.detectedRunners,
+            modelId: settings.plannerModelId || undefined,
+            signal: abortController.signal,
+            onToolCall: (toolName, input) => {
+              const argPreview =
+                Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
+              void this.appendSessionLog(
+                session,
+                'Planner',
+                'high',
+                `Called tool \`${toolName}\`${argPreview}`
+              );
+            },
+            onLog: (msg) => {
+              void this.appendSessionLog(session, 'Planner', 'high', msg);
+            },
+          });
+
+          this.recordSessionTokens(
+            session,
+            'planner',
+            refinedPlannerRes.totalInputTokens,
+            refinedPlannerRes.totalOutputTokens
+          );
+
+          const refinedPlan = refinedPlannerRes.plan;
+          activePlan = refinedPlan;
+          session = await this.sessionStore.writePlanArtifact(session, refinedPlan);
+
+          const sameWorkerSet =
+            refinedPlan.subtasks.length === wtCtx.workers.length &&
+            refinedPlan.subtasks.every((st, i) => wtCtx.workers[i]?.workerId === st.id);
+
+          if (sameWorkerSet) {
+            session.runState.workers = session.runState.workers.map((w, idx) => ({
+              ...w,
+              role: refinedPlan.subtasks[idx].role,
+              ownedPaths: refinedPlan.subtasks[idx].ownedPaths,
+            }));
+          } else {
+            const nextSubRunId = crypto.randomBytes(4).toString('hex');
+            wtCtx = await this.worktreeManager.replaceWorkerWorktrees(
+              wtCtx,
+              nextSubRunId,
+              refinedPlan.subtasks.map((s) => s.id)
+            );
+            this.activeRunWorktrees.set(session.sessionId, wtCtx);
+            session.runState.workers = refinedPlan.subtasks.map((subtask, idx) => ({
+              workerId: subtask.id,
+              role: subtask.role,
+              branch: wtCtx.workers[idx].branch,
+              worktreePath: wtCtx.workers[idx].worktreePath,
+              ownedPaths: subtask.ownedPaths,
+              status: 'idle',
+              summary: '',
+              toolCalls: 0,
+            }));
+            // Newly allocated workers must all execute their refined subtasks
+            feedbackByWorker = {};
+          }
+
+          await this.appendSessionLog(
+            session,
+            'Planner',
+            'high',
+            `Refined plan.md for Iteration ${iteration + 1} (${refinedPlan.subtasks.length} worker(s): ${refinedPlan.subtasks.map((s) => `${s.id} [${s.role}]`).join(', ')}).`
+          );
+        } catch (refineErr) {
+          if (abortController.signal.aborted) {
+            throw refineErr;
+          }
+          const msg = refineErr instanceof Error ? refineErr.message : String(refineErr);
+          await this.appendSessionLog(
+            session,
+            'Planner',
+            'high',
+            `Plan refinement fallback (${msg}); proceeding to Iteration ${iteration + 1} with existing plan and Evaluator feedback.`
+          );
+        }
+      }
     }
 
     // Max iterations exhausted without Evaluator approval:
