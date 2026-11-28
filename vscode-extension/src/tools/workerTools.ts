@@ -1,0 +1,168 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { IGNORED_COMMIT_PATHSPECS, runGit, runShellCommand } from '../git/gitRunner';
+import type { AgentToolDefinition } from '../types';
+import { assertOwnedByWorker, resolveSafePath } from './pathGuard';
+
+const SKIPPED_DIRS = new Set(['.git', '__pycache__', '.pytest_cache', 'node_modules']);
+
+async function listWorktreeFiles(rootDir: string, baseDir: string): Promise<string[]> {
+  const files: string[] = [];
+  async function walk(dir: string): Promise<void> {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRS.has(entry.name)) {
+          await walk(path.join(dir, entry.name));
+        }
+      } else if (entry.isFile()) {
+        files.push(path.relative(rootDir, path.join(dir, entry.name)).replace(/\\/g, '/'));
+      }
+    }
+  }
+  await walk(baseDir);
+  return files;
+}
+
+export interface WorkerToolsOptions {
+  worktreeDir: string;
+  branchName: string;
+  ownedPaths: string[];
+  testTimeoutMs: number;
+}
+
+/**
+ * File I/O, test runner, and git commit tools locked to a single worker's isolated Git worktree
+ * and strictly enforced against its declared `ownedPaths`.
+ */
+export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinition[] {
+  const root = path.resolve(options.worktreeDir);
+
+  return [
+    {
+      name: 'write_file',
+      description: 'Write UTF-8 content to a file inside this worker’s isolated Git worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          rel_path: { type: 'string', description: 'Relative path inside the worktree.' },
+          content: { type: 'string', description: 'Full UTF-8 file content.' },
+        },
+        required: ['rel_path', 'content'],
+      },
+      execute: async (input) => {
+        try {
+          const relPath = String(input.rel_path ?? '');
+          const content = String(input.content ?? '');
+          const target = resolveSafePath(root, relPath);
+          assertOwnedByWorker(relPath, options.ownedPaths);
+          await fs.mkdir(path.dirname(target), { recursive: true });
+          await fs.writeFile(target, content, 'utf8');
+          return { status: 'success', path: relPath };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    },
+    {
+      name: 'read_file',
+      description: 'Read a UTF-8 text file inside this worker’s isolated Git worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          rel_path: { type: 'string', description: 'Relative path inside the worktree.' },
+        },
+        required: ['rel_path'],
+      },
+      execute: async (input) => {
+        try {
+          const relPath = String(input.rel_path ?? '');
+          const target = resolveSafePath(root, relPath);
+          const content = await fs.readFile(target, 'utf8');
+          return { status: 'success', content };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    },
+    {
+      name: 'list_files',
+      description: 'List relative file paths inside this worker’s isolated Git worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          rel_dir: { type: 'string', description: 'Optional relative directory (defaults to ".").' },
+        },
+      },
+      execute: async (input) => {
+        try {
+          const relDir = typeof input.rel_dir === 'string' && input.rel_dir.trim() ? input.rel_dir : '.';
+          const base = resolveSafePath(root, relDir);
+          const files = await listWorktreeFiles(root, base);
+          return { status: 'success', files };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    },
+    {
+      name: 'run_tests',
+      description: 'Run tests or syntax checks inside this worker’s isolated Git worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command to run (e.g. pytest, npm test).' },
+        },
+        required: ['command'],
+      },
+      execute: async (input) => {
+        const command = String(input.command ?? '').trim();
+        return runShellCommand(command, root, options.testTimeoutMs);
+      },
+    },
+    {
+      name: 'commit_worktree',
+      description: 'Stage and commit all non-cache changes on this worker’s Git branch.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', description: 'Commit message describing the changes.' },
+        },
+        required: ['message'],
+      },
+      execute: async (input) => {
+        const commitMsg =
+          String(input.message ?? '').trim() || `chore(${options.branchName}): update files`;
+
+        const addRes = await runGit(root, ['add', '-A', '--', '.', ...IGNORED_COMMIT_PATHSPECS]);
+        if (addRes.returncode !== 0) {
+          return {
+            status: 'error',
+            branch: options.branchName,
+            output: (addRes.stdout + addRes.stderr).trim(),
+          };
+        }
+
+        const diffCheck = await runGit(root, ['diff', '--cached', '--stat']);
+        if (diffCheck.returncode !== 0) {
+          return {
+            status: 'error',
+            branch: options.branchName,
+            output: (diffCheck.stdout + diffCheck.stderr).trim(),
+          };
+        }
+        if (!diffCheck.stdout.trim()) {
+          return { status: 'no_changes', branch: options.branchName };
+        }
+
+        const commitRes = await runGit(root, ['commit', '-m', commitMsg]);
+        return {
+          status: commitRes.returncode === 0 ? 'committed' : 'error',
+          branch: options.branchName,
+          output: (commitRes.stdout + commitRes.stderr).trim(),
+        };
+      },
+    },
+  ];
+}

@@ -1,0 +1,209 @@
+/**
+ * Core domain types shared across the Agent Fleet extension host and webview UI.
+ */
+
+export type ModelRole = 'planner' | 'evaluator' | 'worker';
+export type ModelTier = 'high' | 'low';
+
+export interface ModelDescriptor {
+  id: string;
+  name: string;
+  vendor: string;
+  family: string;
+  version: string;
+  maxInputTokens: number;
+  suggestedTier: ModelTier;
+}
+
+export interface TierModelSelection {
+  plannerModelId: string;
+  evaluatorModelId: string;
+  workerModelId: string;
+}
+
+export interface Subtask {
+  id: string;
+  role: string;
+  ownedPaths: string[];
+  instructions: string;
+}
+
+export interface ExecutionPlan {
+  summary: string;
+  testCommand: string;
+  acceptanceCriteria: string[];
+  subtasks: Subtask[];
+}
+
+export interface WorkerRunReport {
+  workerId: string;
+  role: string;
+  branch: string;
+  worktreePath: string;
+  ownedPaths: string[];
+  status: 'idle' | 'running' | 'committed' | 'no_changes' | 'failed';
+  summary: string;
+  toolCalls: number;
+  lastTool?: string;
+  error?: string;
+}
+
+export interface ChangedFileSummary {
+  path: string;
+  status: 'A' | 'M' | 'D' | 'R' | string;
+}
+
+export interface GateResult {
+  iteration: number;
+  succeeded: boolean;
+  summary: string;
+  failureLog: string;
+  stagingBranch: string;
+  baseBranch: string;
+  stagedDiff: string;
+  changedFiles: ChangedFileSummary[];
+}
+
+export interface EvalVerdict {
+  approved: boolean;
+  score: number;
+  summary: string;
+  issues: string[];
+  feedbackByWorker: Record<string, string>;
+}
+
+export interface RoundRecord {
+  iteration: number;
+  gateSucceeded: boolean;
+  gateSummary: string;
+  evalApproved: boolean;
+  evalScore: number;
+  evalSummary: string;
+}
+
+export interface TelemetrySnapshot {
+  highTierTokens: number;
+  lowTierTokens: number;
+  plannerTokens: number;
+  evaluatorTokens: number;
+  workerTokens: number;
+  highTierCalls: number;
+  lowTierCalls: number;
+  offloadPercent: number;
+}
+
+export type FleetPhase =
+  | 'idle'
+  | 'planning'
+  | 'workers_running'
+  | 'merge_gate'
+  | 'evaluating'
+  | 'awaiting_review'
+  | 'completed'
+  | 'halted'
+  | 'cancelled'
+  | 'error';
+
+export interface ActivityLogEntry {
+  timestamp: string;
+  author: string;
+  tier: ModelTier | 'deterministic';
+  message: string;
+}
+
+export interface FleetRunState {
+  runId: string | null;
+  phase: FleetPhase;
+  prompt: string;
+  iteration: number;
+  maxIterations: number;
+  plan: ExecutionPlan | null;
+  workers: WorkerRunReport[];
+  lastGateResult: GateResult | null;
+  lastVerdict: EvalVerdict | null;
+  roundHistory: RoundRecord[];
+  telemetry: TelemetrySnapshot;
+  stagingBranch: string | null;
+  baseBranch: string | null;
+  changedFiles: ChangedFileSummary[];
+  logs: ActivityLogEntry[];
+  errorMessage?: string;
+}
+
+export interface FleetSettings {
+  plannerModelId: string;
+  evaluatorModelId: string;
+  workerModelId: string;
+  maxWorkers: number;
+  maxIterations: number;
+  reviewOnPass: boolean;
+  testCommand: string;
+  testTimeoutSeconds: number;
+  autoMerge: boolean;
+}
+
+export interface AgentToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  execute: (input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}
+
+export interface LmRequestOptions {
+  role: ModelRole;
+  tier: ModelTier;
+  modelId?: string;
+  systemPrompt: string;
+  userPrompt: string;
+  tools?: AgentToolDefinition[];
+  maxToolRounds?: number;
+  onToolCall?: (toolName: string, input: Record<string, unknown>) => void;
+  onTextChunk?: (chunk: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface LmResponse {
+  text: string;
+  modelId: string;
+  modelName: string;
+  inputTokens: number;
+  outputTokens: number;
+  toolCallsExecuted: number;
+}
+
+export interface LmClient {
+  sendRequest(options: LmRequestOptions): Promise<LmResponse>;
+}
+
+export function createEmptyTelemetry(): TelemetrySnapshot {
+  return {
+    highTierTokens: 0,
+    lowTierTokens: 0,
+    plannerTokens: 0,
+    evaluatorTokens: 0,
+    workerTokens: 0,
+    highTierCalls: 0,
+    lowTierCalls: 0,
+    offloadPercent: 0,
+  };
+}
+
+export function createInitialRunState(maxIterations = 3): FleetRunState {
+  return {
+    runId: null,
+    phase: 'idle',
+    prompt: '',
+    iteration: 0,
+    maxIterations,
+    plan: null,
+    workers: [],
+    lastGateResult: null,
+    lastVerdict: null,
+    roundHistory: [],
+    telemetry: createEmptyTelemetry(),
+    stagingBranch: null,
+    baseBranch: null,
+    changedFiles: [],
+    logs: [],
+  };
+}

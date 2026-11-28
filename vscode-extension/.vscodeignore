@@ -1,0 +1,8 @@
+src/**
+webview-ui/**
+node_modules/**
+tsconfig.json
+vitest.config.ts
+esbuild.config.mjs
+.gitignore
+*.map

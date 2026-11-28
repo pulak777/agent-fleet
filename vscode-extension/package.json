@@ -1,0 +1,168 @@
+{
+  "name": "agent-fleet",
+  "displayName": "Agent Fleet",
+  "description": "Tiered multi-agent coding fleet for VS Code: high-capability models plan & evaluate, lower-capability models execute in parallel Git worktrees.",
+  "version": "0.1.0",
+  "publisher": "pulak777",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package": "npm run build && vsce package --no-dependencies"
+  },
+  "contributes": {
+    "chatParticipants": [
+      {
+        "id": "agent-fleet.fleet",
+        "name": "fleet",
+        "fullName": "Agent Fleet",
+        "description": "Tiered multi-agent coding fleet (High-tier Planner & Evaluator, Low-tier Parallel Workers)",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "run",
+            "description": "Plan, execute in parallel worktrees, test, and evaluate a coding task"
+          },
+          {
+            "name": "plan",
+            "description": "Generate and preview the disjoint parallel subtask plan without editing files"
+          },
+          {
+            "name": "review",
+            "description": "Open native diff review for the latest staged fleet changes"
+          },
+          {
+            "name": "models",
+            "description": "Show or configure High-tier (Planner/Evaluator) and Low-tier (Worker) models"
+          }
+        ]
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agent-fleet",
+          "title": "Agent Fleet",
+          "icon": "media/fleet-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agent-fleet": [
+        {
+          "type": "webview",
+          "id": "agentFleet.dashboard",
+          "name": "Fleet Pipeline"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agentFleet.runTask",
+        "title": "Agent Fleet: Run Task"
+      },
+      {
+        "command": "agentFleet.cancelTask",
+        "title": "Agent Fleet: Cancel Active Run"
+      },
+      {
+        "command": "agentFleet.selectModels",
+        "title": "Agent Fleet: Configure Tier Models"
+      },
+      {
+        "command": "agentFleet.openDiff",
+        "title": "Agent Fleet: Inspect Staged Diff"
+      },
+      {
+        "command": "agentFleet.mergeStaging",
+        "title": "Agent Fleet: Merge Staged Changes to Current Branch"
+      },
+      {
+        "command": "agentFleet.applyToWorkingTree",
+        "title": "Agent Fleet: Apply Staged Changes to Working Tree"
+      },
+      {
+        "command": "agentFleet.discardStaging",
+        "title": "Agent Fleet: Discard Staged Changes"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Fleet",
+      "properties": {
+        "agentFleet.models.planner": {
+          "type": "string",
+          "default": "",
+          "description": "VS Code Language Model ID for the High-Capability Planner agent. Leave blank to auto-select the highest-capability available model."
+        },
+        "agentFleet.models.evaluator": {
+          "type": "string",
+          "default": "",
+          "description": "VS Code Language Model ID for the High-Capability Evaluator agent. Leave blank to auto-select the highest-capability available model."
+        },
+        "agentFleet.models.worker": {
+          "type": "string",
+          "default": "",
+          "description": "VS Code Language Model ID for Lower-Capability Parallel Worker agents. Leave blank to auto-select a fast/lower-cost model."
+        },
+        "agentFleet.maxWorkers": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Maximum number of parallel worker worktrees the Planner may spawn for a task."
+        },
+        "agentFleet.maxIterations": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Maximum refinement loop iterations before halting."
+        },
+        "agentFleet.evaluator.reviewOnPass": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, the High-Capability Evaluator reviews the staged diff and test quality even after tests pass. Set to false for faster failure-only diagnosis."
+        },
+        "agentFleet.testCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Override the integration test command run by the Merge Gate. Leave blank to auto-detect (pytest, npm test, cargo test, go test)."
+        },
+        "agentFleet.testTimeoutSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 5,
+          "maximum": 600,
+          "description": "Timeout in seconds for test commands run inside worker worktrees and the merge gate."
+        },
+        "agentFleet.autoMerge": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, automatically merge approved staging changes into the active branch if the working tree is clean. Default false (stage & review first)."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.95.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.8"
+  }
+}

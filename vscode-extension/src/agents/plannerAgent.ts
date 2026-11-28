@@ -1,0 +1,84 @@
+import { findOwnedPathOverlaps } from '../tools/pathGuard';
+import { makePlannerTools } from '../tools/plannerTools';
+import type { ExecutionPlan, LmClient, LmResponse } from '../types';
+import { parseExecutionPlan } from './jsonParser';
+import { buildPlannerSystemPrompt } from './prompts';
+
+export interface PlannerRunOptions {
+  lmClient: LmClient;
+  workspaceRoot: string;
+  userPrompt: string;
+  contextSnippets?: string[];
+  maxWorkers: number;
+  detectedTestCommand: string;
+  modelId?: string;
+  signal?: AbortSignal;
+  onToolCall?: (toolName: string, input: Record<string, unknown>) => void;
+}
+
+export interface PlannerRunResult {
+  plan: ExecutionPlan;
+  response: LmResponse;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  calls: number;
+}
+
+/**
+ * High-Capability Planner agent that inspects the workspace with read-only tools and
+ * produces a validated, disjoint N-worker ExecutionPlan.
+ */
+export async function runPlannerAgent(options: PlannerRunOptions): Promise<PlannerRunResult> {
+  const systemPrompt = buildPlannerSystemPrompt(options.maxWorkers, options.detectedTestCommand);
+  const tools = makePlannerTools(options.workspaceRoot);
+
+  const contextBlock =
+    options.contextSnippets && options.contextSnippets.length > 0
+      ? `\n\n# Attached Editor Context\n${options.contextSnippets.join('\n\n')}`
+      : '';
+
+  let userPrompt = `${options.userPrompt}${contextBlock}`;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let calls = 0;
+  let lastError = '';
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const response = await options.lmClient.sendRequest({
+      role: 'planner',
+      tier: 'high',
+      modelId: options.modelId,
+      systemPrompt,
+      userPrompt,
+      tools,
+      maxToolRounds: 12,
+      onToolCall: options.onToolCall,
+      signal: options.signal,
+    });
+
+    totalInputTokens += response.inputTokens;
+    totalOutputTokens += response.outputTokens;
+    calls += 1;
+
+    try {
+      const plan = parseExecutionPlan(
+        response.text,
+        options.detectedTestCommand,
+        options.maxWorkers
+      );
+      const overlaps = findOwnedPathOverlaps(plan.subtasks);
+      if (overlaps.length > 0) {
+        throw new Error(`Overlapping ownedPaths detected: ${overlaps.join('; ')}`);
+      }
+      return { plan, response, totalInputTokens, totalOutputTokens, calls };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      userPrompt =
+        `${options.userPrompt}${contextBlock}\n\n` +
+        `Your previous plan was rejected due to a schema or ownership error: ${lastError}\n` +
+        `Please return a corrected JSON ExecutionPlan with strictly disjoint ownedPaths.`;
+    }
+  }
+
+  throw new Error(`Planner failed to produce a valid disjoint ExecutionPlan: ${lastError}`);
+}
