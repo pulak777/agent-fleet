@@ -30,8 +30,9 @@ export async function executeMergeGate(options: {
   iteration: number;
   testCommand: string;
   testTimeoutMs: number;
+  failedWorkers?: Array<{ workerId: string; error?: string }>;
 }): Promise<GateResult> {
-  const { ctx, worktreeManager, iteration, testCommand, testTimeoutMs } = options;
+  const { ctx, worktreeManager, iteration, testCommand, testTimeoutMs, failedWorkers = [] } = options;
 
   try {
     await worktreeManager.resetStagingWorktree(ctx);
@@ -84,6 +85,52 @@ export async function executeMergeGate(options: {
   ]);
   const stagedDiff = diffRes.stdout.slice(0, 40_000);
   const changedFiles = parseNameStatus(nameStatusRes.stdout);
+
+  if (failedWorkers.length > 0 && changedFiles.length === 0) {
+    const details = failedWorkers
+      .map((w) => `- ${w.workerId}: ${w.error || 'worker failed'}`)
+      .join('\n');
+    return {
+      iteration,
+      succeeded: false,
+      summary: `[Gate] ${failedWorkers.length} worker(s) failed and produced 0 committed file changes (iter ${iteration}).`,
+      failureLog: `Worker execution failed before committing changes:\n${details}`,
+      stagingBranch: ctx.stagingBranch,
+      baseBranch: ctx.baseBranch,
+      stagedDiff,
+      changedFiles,
+    };
+  }
+
+  if (failedWorkers.length > 0) {
+    const details = failedWorkers
+      .map((w) => `- ${w.workerId}: ${w.error || 'worker failed'}`)
+      .join('\n');
+    return {
+      iteration,
+      succeeded: false,
+      summary: `[Gate] ${failedWorkers.length} worker(s) failed during execution (iter ${iteration}).`,
+      failureLog: `One or more workers failed before completing their assigned subtask:\n${details}`,
+      stagingBranch: ctx.stagingBranch,
+      baseBranch: ctx.baseBranch,
+      stagedDiff,
+      changedFiles,
+    };
+  }
+
+  if (changedFiles.length === 0) {
+    return {
+      iteration,
+      succeeded: false,
+      summary: `[Gate] Workers produced 0 committed file changes (iter ${iteration}).`,
+      failureLog:
+        'No files were created or modified by any worker branch. Workers must write their changes and call commit_worktree.',
+      stagingBranch: ctx.stagingBranch,
+      baseBranch: ctx.baseBranch,
+      stagedDiff,
+      changedFiles,
+    };
+  }
 
   const trimmedCmd = testCommand.trim();
   if (!trimmedCmd) {

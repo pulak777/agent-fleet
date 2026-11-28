@@ -4,14 +4,20 @@ import { IGNORED_COMMIT_PATHSPECS, runGit, runShellCommand } from '../git/gitRun
 import type { AgentToolDefinition } from '../types';
 import { assertOwnedByWorker, resolveSafePath } from './pathGuard';
 
-const SKIPPED_DIRS = new Set(['.git', '__pycache__', '.pytest_cache', 'node_modules']);
+const SKIPPED_DIRS = new Set(['.git', '__pycache__', '.pytest_cache', 'node_modules', 'target', 'build', 'dist']);
 
-async function listWorktreeFiles(rootDir: string, baseDir: string): Promise<string[]> {
+async function listWorktreeFiles(rootDir: string, baseDir: string, maxFiles = 250): Promise<string[]> {
   const files: string[] = [];
   async function walk(dir: string): Promise<void> {
+    if (files.length >= maxFiles) {
+      return;
+    }
     const entries = await fs.readdir(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (files.length >= maxFiles) {
+        return;
+      }
       if (entry.isDirectory()) {
         if (!SKIPPED_DIRS.has(entry.name)) {
           await walk(path.join(dir, entry.name));
@@ -79,7 +85,9 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
         try {
           const relPath = String(input.rel_path ?? '');
           const target = resolveSafePath(root, relPath);
-          const content = await fs.readFile(target, 'utf8');
+          const raw = await fs.readFile(target, 'utf8');
+          const content =
+            raw.length > 12_000 ? `${raw.slice(0, 12_000)}\n... [truncated]` : raw;
           return { status: 'success', content };
         } catch (err) {
           return { status: 'error', message: err instanceof Error ? err.message : String(err) };

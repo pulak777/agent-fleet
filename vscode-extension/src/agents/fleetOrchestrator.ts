@@ -857,6 +857,12 @@ export class FleetOrchestrator {
         runId,
         plan.subtasks.map((s) => s.id)
       );
+      await this.appendSessionLog(
+        session,
+        'Fleet',
+        'deterministic',
+        `Created isolated worktrees (staging: ${wtCtx.stagingWorktreePath}).`
+      );
     }
 
     this.activeRunWorktrees.set(session.sessionId, wtCtx);
@@ -988,12 +994,17 @@ export class FleetOrchestrator {
           : `Merging worker branches into ${wtCtx.stagingBranch} (no test command configured)...`
       );
 
+      const failedWorkers = session.runState.workers
+        .filter((w) => w.status === 'failed')
+        .map((w) => ({ workerId: w.workerId, error: w.error }));
+
       const gateResult = await executeMergeGate({
         ctx: wtCtx,
         worktreeManager: this.worktreeManager,
         iteration,
         testCommand: plan.testCommand,
         testTimeoutMs,
+        failedWorkers,
       });
 
       session.runState.lastGateResult = gateResult;

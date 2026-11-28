@@ -358,6 +358,11 @@ function renderSessionChangesCard(session: FleetSession | null, active: boolean,
           ? `<div class="muted">Worktree branch: <code>${escapeHtml(session.runState.stagingBranch)}</code> (base: <code>${escapeHtml(session.runState.baseBranch ?? 'HEAD')}</code>)</div>`
           : ''
       }
+      ${
+        session.worktree?.stagingWorktreePath
+          ? `<div class="muted" style="word-break:break-all;">Worktree path: <code>${escapeHtml(session.worktree.stagingWorktreePath)}</code></div>`
+          : ''
+      }
       <div class="col">${fileRowsHtml}</div>
       ${
         isStaged && files.length > 0
