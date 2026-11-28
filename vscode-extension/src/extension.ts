@@ -2,9 +2,10 @@ import * as vscode from 'vscode';
 import { FleetOrchestrator } from './agents/fleetOrchestrator';
 import { WorktreeManager } from './git/worktreeManager';
 import { VsCodeLmClient, VsCodeModelCatalog } from './models/lmClient';
+import { SessionStore } from './sessions/sessionStore';
 import { readFleetSettings, updateRoleModelSetting } from './settings';
-import type { ModelRole } from './types';
 import { registerFleetLanguageModelTools } from './tools/fleetLmTools';
+import type { ModelRole } from './types';
 import {
   DiffReviewController,
   FLEET_GIT_SCHEME,
@@ -34,15 +35,26 @@ export function activate(context: vscode.ExtensionContext): void {
     (source, message) => logger.info(source, message)
   );
 
-  const worktreeManager = new WorktreeManager(context.globalStorageUri.fsPath);
-  const orchestrator = new FleetOrchestrator(lmClient, worktreeManager, (source, message, err) => {
-    if (err) {
-      logger.error(source, message, err);
-    } else {
-      logger.info(source, message);
-    }
-  });
-  const diffReview = new DiffReviewController(orchestrator);
+  const storageRoot = context.globalStorageUri.fsPath;
+  const worktreeManager = new WorktreeManager(storageRoot);
+  const sessionStore = new SessionStore(context.workspaceState, storageRoot);
+  const orchestrator = new FleetOrchestrator(
+    lmClient,
+    worktreeManager,
+    (source, message, err) => {
+      if (err) {
+        logger.error(source, message, err);
+      } else {
+        logger.info(source, message);
+      }
+    },
+    sessionStore
+  );
+
+  const defaultWorkspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+  void orchestrator.initializeSessions(defaultWorkspaceRoot);
+
+  const diffReview = new DiffReviewController(orchestrator, worktreeManager);
   const statusBar = new FleetStatusBar();
   const webviewProvider = new FleetWebviewProvider(
     context.extensionUri,
@@ -69,6 +81,90 @@ export function activate(context: vscode.ExtensionContext): void {
       void webviewProvider.postState();
     }),
 
+    // Automatically validate and sync manual edits when a user saves a session's plan.md in VS Code
+    vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      const matchedSession = sessionStore.findSessionByPlanFilePath(doc.uri.fsPath);
+      if (!matchedSession) {
+        return;
+      }
+      const settings = readFleetSettings();
+      try {
+        await orchestrator.updateSessionPlanFromMarkdown({
+          sessionId: matchedSession.sessionId,
+          planMarkdown: doc.getText(),
+          maxWorkers: settings.maxWorkers,
+        });
+        vscode.window.setStatusBarMessage(
+          `$(check) Agent Fleet: Synced plan.md for "${matchedSession.title}"`,
+          4000
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        vscode.window.showErrorMessage(`Agent Fleet plan.md validation failed: ${msg}`);
+      }
+    }),
+
+    vscode.commands.registerCommand('agentFleet.newSession', async () => {
+      const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+      const title = await vscode.window.showInputBox({
+        title: 'Agent Fleet — New Session',
+        prompt: 'Optional title for the new Fleet session (leave blank for auto-title)',
+        placeHolder: 'e.g. Auth token refresh refactor',
+      });
+      if (title === undefined) {
+        return;
+      }
+      const settings = readFleetSettings();
+      await orchestrator.createSession({
+        title: title.trim() || undefined,
+        workspaceRoot: workspaceFolder?.uri.fsPath ?? '',
+        maxIterations: settings.maxIterations,
+        switchTo: true,
+      });
+      await vscode.commands.executeCommand('agentFleet.dashboard.focus');
+    }),
+
+    vscode.commands.registerCommand('agentFleet.switchSession', async () => {
+      const summaries = orchestrator.listSessionSummaries();
+      if (summaries.length === 0) {
+        vscode.window.showInformationMessage('Agent Fleet: No sessions yet.');
+        return;
+      }
+      const activeId = orchestrator.getActiveSession()?.sessionId;
+      const picked = await vscode.window.showQuickPick(
+        summaries.map((s) => ({
+          label: `${s.sessionId === activeId ? '$(check) ' : ''}${s.title}`,
+          description: `${s.phase} · ${s.changedFilesCount} file(s)`,
+          detail: s.prompt || 'No task prompt yet',
+          sessionId: s.sessionId,
+        })),
+        {
+          title: 'Agent Fleet — Switch Session',
+          placeHolder: 'Select a session to inspect',
+        }
+      );
+      if (picked) {
+        await orchestrator.switchSession(picked.sessionId);
+        await vscode.commands.executeCommand('agentFleet.dashboard.focus');
+      }
+    }),
+
+    vscode.commands.registerCommand('agentFleet.deleteSession', async () => {
+      const active = orchestrator.getActiveSession();
+      if (!active) {
+        return;
+      }
+      const confirm = await vscode.window.showWarningMessage(
+        `Delete session "${active.title}" and discard any unmerged staging worktree changes?`,
+        { modal: true },
+        'Delete Session'
+      );
+      if (confirm === 'Delete Session') {
+        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+        await orchestrator.deleteSession(active.sessionId, wsRoot);
+      }
+    }),
+
     vscode.commands.registerCommand('agentFleet.runTask', async () => {
       const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
       if (!workspaceFolder) {
@@ -92,6 +188,67 @@ export function activate(context: vscode.ExtensionContext): void {
       if (result.phase === 'awaiting_review' && settings.autoMerge) {
         await diffReview.mergeStagingToCurrentBranch();
       }
+    }),
+
+    vscode.commands.registerCommand('agentFleet.replanSession', async () => {
+      const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+      if (!workspaceFolder) {
+        vscode.window.showWarningMessage('Agent Fleet: Please open a Git workspace folder first.');
+        return;
+      }
+      const active = orchestrator.getActiveSession();
+      if (!active?.runState.prompt) {
+        vscode.window.showWarningMessage('Agent Fleet: Active session has no task prompt to re-plan.');
+        return;
+      }
+      const guidance = await vscode.window.showInputBox({
+        title: `Re-run Planning — ${active.title}`,
+        prompt: 'Optional guidance for the High-Capability Planner (leave blank to re-plan from existing context)',
+        placeHolder: 'e.g. Split database layer into a separate worker and add edge-case tests',
+      });
+      if (guidance === undefined) {
+        return;
+      }
+      await vscode.commands.executeCommand('agentFleet.dashboard.focus');
+      const settings = readFleetSettings();
+      await orchestrator.replanSession({
+        sessionId: active.sessionId,
+        workspaceRoot: workspaceFolder.uri.fsPath,
+        settings,
+        additionalGuidance: guidance.trim() || undefined,
+        autoExecute: false,
+      });
+    }),
+
+    vscode.commands.registerCommand('agentFleet.executePlan', async () => {
+      const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+      if (!workspaceFolder) {
+        vscode.window.showWarningMessage('Agent Fleet: Please open a Git workspace folder first.');
+        return;
+      }
+      const active = orchestrator.getActiveSession();
+      if (!active?.runState.plan) {
+        vscode.window.showWarningMessage('Agent Fleet: Active session has no plan to execute.');
+        return;
+      }
+      await vscode.commands.executeCommand('agentFleet.dashboard.focus');
+      const settings = readFleetSettings();
+      const result = await orchestrator.executeSessionPlan({
+        sessionId: active.sessionId,
+        workspaceRoot: workspaceFolder.uri.fsPath,
+        settings,
+      });
+      if (result.phase === 'awaiting_review' && settings.autoMerge) {
+        await diffReview.mergeStagingToCurrentBranch(active.sessionId);
+      }
+    }),
+
+    vscode.commands.registerCommand('agentFleet.openPlan', async () => {
+      await diffReview.openPlanDocument(undefined, false);
+    }),
+
+    vscode.commands.registerCommand('agentFleet.openEvalReport', async () => {
+      await diffReview.openEvalDocument(undefined, true);
     }),
 
     vscode.commands.registerCommand('agentFleet.cancelTask', () => {
@@ -158,8 +315,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
     {
       dispose: () => {
+        // Cancel any active LLM/worker run; persisted session staging worktrees remain intact across reloads.
         orchestrator.cancel();
-        void orchestrator.discardActiveStaging();
       },
     }
   );

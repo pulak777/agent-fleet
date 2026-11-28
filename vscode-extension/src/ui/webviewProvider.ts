@@ -36,10 +36,15 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this.getHtml(webviewView.webview);
 
     webviewView.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+      const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+      const wsRoot = workspaceFolder?.uri.fsPath ?? '';
+      const sessionId = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : undefined;
+
       switch (msg.type) {
         case 'ready':
           await this.postState();
           break;
+
         case 'setModel': {
           const role = msg.role as ModelRole;
           const modelId = String(msg.modelId ?? '');
@@ -49,15 +54,71 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+
         case 'setReviewOnPass': {
           await updateReviewOnPassSetting(Boolean(msg.enabled));
           await this.postState();
           break;
         }
+
+        case 'newSession': {
+          const settings = readFleetSettings();
+          const title = typeof msg.title === 'string' ? msg.title.trim() : undefined;
+          await this.orchestrator.createSession({
+            title: title || undefined,
+            workspaceRoot: wsRoot,
+            maxIterations: settings.maxIterations,
+            switchTo: true,
+          });
+          break;
+        }
+
+        case 'switchSession': {
+          if (sessionId) {
+            await this.orchestrator.switchSession(sessionId);
+          }
+          break;
+        }
+
+        case 'renameSession': {
+          const target = this.orchestrator.getSession(sessionId);
+          if (!target) {
+            break;
+          }
+          const newTitle = await vscode.window.showInputBox({
+            title: 'Rename Agent Fleet Session',
+            prompt: 'Enter a new title for this session',
+            value: target.title,
+          });
+          if (newTitle && newTitle.trim()) {
+            await this.orchestrator.renameSession(target.sessionId, newTitle.trim());
+          }
+          break;
+        }
+
+        case 'deleteSession': {
+          const target = this.orchestrator.getSession(sessionId);
+          if (!target) {
+            break;
+          }
+          const hasStaged = target.changesStatus === 'staged' && target.runState.changedFiles.length > 0;
+          if (hasStaged) {
+            const confirm = await vscode.window.showWarningMessage(
+              `Session "${target.title}" has ${target.runState.changedFiles.length} unmerged staged file(s). Delete session and discard its worktree?`,
+              { modal: true },
+              'Delete & Discard'
+            );
+            if (confirm !== 'Delete & Discard') {
+              break;
+            }
+          }
+          await this.orchestrator.deleteSession(target.sessionId, wsRoot);
+          break;
+        }
+
         case 'runTask': {
           const prompt = String(msg.prompt ?? '').trim();
           const planOnly = Boolean(msg.planOnly);
-          const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
           if (!workspaceFolder) {
             vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
             return;
@@ -66,36 +127,185 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
             return;
           }
           const settings = readFleetSettings();
-          this.logger?.info('UI', `Starting ${planOnly ? 'plan-only' : 'full'} run in ${workspaceFolder.uri.fsPath}`);
-          void this.orchestrator.run({
-            prompt,
-            workspaceRoot: workspaceFolder.uri.fsPath,
-            settings,
-            planOnly,
-          });
+          this.logger?.info(
+            'UI',
+            `Starting ${planOnly ? 'plan-only' : 'full'} run in ${workspaceFolder.uri.fsPath}`
+          );
+          void this.orchestrator
+            .run({
+              prompt,
+              workspaceRoot: workspaceFolder.uri.fsPath,
+              settings,
+              sessionId,
+              planOnly,
+            })
+            .then(async (res) => {
+              if (!planOnly && res.phase === 'awaiting_review' && settings.autoMerge) {
+                await this.diffReview.mergeStagingToCurrentBranch(sessionId);
+              }
+            });
           break;
         }
+
+        case 'replanSession': {
+          if (!workspaceFolder) {
+            vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
+            return;
+          }
+          const guidance = String(msg.guidance ?? '').trim();
+          const promptOverride =
+            typeof msg.promptOverride === 'string' && msg.promptOverride.trim()
+              ? msg.promptOverride.trim()
+              : undefined;
+          const autoExecute = Boolean(msg.autoExecute);
+          const settings = readFleetSettings();
+          void this.orchestrator
+            .replanSession({
+              sessionId,
+              workspaceRoot: workspaceFolder.uri.fsPath,
+              settings,
+              promptOverride,
+              additionalGuidance: guidance || undefined,
+              autoExecute,
+            })
+            .then(async (res) => {
+              if (autoExecute && res.phase === 'awaiting_review' && settings.autoMerge) {
+                await this.diffReview.mergeStagingToCurrentBranch(sessionId);
+              }
+            });
+          break;
+        }
+
+        case 'savePlanMarkdown': {
+          const planMarkdown = String(msg.planMarkdown ?? '');
+          const executeAfterSave = Boolean(msg.executeAfterSave);
+          const settings = readFleetSettings();
+          try {
+            await this.orchestrator.updateSessionPlanFromMarkdown({
+              sessionId,
+              planMarkdown,
+              maxWorkers: settings.maxWorkers,
+            });
+            await this.view?.webview.postMessage({ type: 'planSaveSuccess' });
+            await this.postState();
+
+            if (executeAfterSave) {
+              if (!workspaceFolder) {
+                vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
+                return;
+              }
+              void this.orchestrator
+                .executeSessionPlan({
+                  sessionId,
+                  workspaceRoot: workspaceFolder.uri.fsPath,
+                  settings,
+                })
+                .then(async (res) => {
+                  if (res.phase === 'awaiting_review' && settings.autoMerge) {
+                    await this.diffReview.mergeStagingToCurrentBranch(sessionId);
+                  }
+                });
+            }
+          } catch (err) {
+            const errorMsg = err instanceof Error ? err.message : String(err);
+            await this.view?.webview.postMessage({
+              type: 'planSaveError',
+              error: errorMsg,
+            });
+          }
+          break;
+        }
+
+        case 'executePlan': {
+          if (!workspaceFolder) {
+            vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
+            return;
+          }
+          const settings = readFleetSettings();
+          void this.orchestrator
+            .executeSessionPlan({
+              sessionId,
+              workspaceRoot: workspaceFolder.uri.fsPath,
+              settings,
+            })
+            .then(async (res) => {
+              if (res.phase === 'awaiting_review' && settings.autoMerge) {
+                await this.diffReview.mergeStagingToCurrentBranch(sessionId);
+              }
+            });
+          break;
+        }
+
+        case 'refineSession': {
+          if (!workspaceFolder) {
+            vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
+            return;
+          }
+          const userFeedback = String(msg.userFeedback ?? '').trim();
+          const settings = readFleetSettings();
+          void this.orchestrator
+            .refineSessionAfterEval({
+              sessionId,
+              workspaceRoot: workspaceFolder.uri.fsPath,
+              settings,
+              userFeedback: userFeedback || undefined,
+            })
+            .then(async (res) => {
+              if (res.phase === 'awaiting_review' && settings.autoMerge) {
+                await this.diffReview.mergeStagingToCurrentBranch(sessionId);
+              }
+            });
+          break;
+        }
+
         case 'cancelTask':
-          this.orchestrator.cancel();
+          this.orchestrator.cancel(sessionId);
           break;
+
+        case 'openPlanDoc':
+          await this.diffReview.openPlanDocument(sessionId, Boolean(msg.preview));
+          break;
+
+        case 'openEvalDoc':
+          await this.diffReview.openEvalDocument(sessionId, Boolean(msg.preview));
+          break;
+
         case 'openDiff':
-          await this.diffReview.openFileDiff(String(msg.path ?? ''));
+          await this.diffReview.openFileDiff(String(msg.path ?? ''), sessionId);
           break;
+
+        case 'openAllDiffs':
+          await this.diffReview.openAllDiffs(sessionId);
+          break;
+
+        case 'discardFile':
+          await this.diffReview.discardFile(String(msg.path ?? ''), sessionId);
+          break;
+
         case 'mergeStaging':
-          await this.diffReview.mergeStagingToCurrentBranch();
+          await this.diffReview.mergeStagingToCurrentBranch(sessionId);
           break;
+
         case 'applyWorkingTree':
-          await this.diffReview.applyStagingToWorkingTree();
+          await this.diffReview.applyStagingToWorkingTree(sessionId);
           break;
+
+        case 'createBranch':
+          await this.diffReview.createBranchFromSession(undefined, sessionId);
+          break;
+
         case 'discardStaging':
-          await this.diffReview.discardStaging();
+          await this.diffReview.discardStaging(sessionId);
           break;
+
         case 'openOutput':
           this.logger?.show(false);
           break;
+
         case 'openSettings':
           await vscode.commands.executeCommand('workbench.action.openSettings', 'agentFleet');
           break;
+
         case 'copyLogs': {
           const state = this.orchestrator.getState();
           const lines = state.logs.map(
@@ -118,12 +328,16 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     }
     const models = await this.catalog.listModels().catch(() => []);
     const settings = readFleetSettings();
+    const sessions = this.orchestrator.listSessionSummaries();
+    const activeSession = this.orchestrator.getActiveSession();
     const runState = this.orchestrator.getState();
 
     await this.view.webview.postMessage({
       type: 'stateUpdate',
       models,
       settings,
+      sessions,
+      activeSession,
       runState,
     });
   }
@@ -164,7 +378,7 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       margin: 0;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 9px;
       line-height: 1.4;
     }
     .header-bar {
@@ -206,17 +420,66 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       0%, 100% { opacity: 1; transform: scale(1); }
       50% { opacity: 0.35; transform: scale(0.8); }
     }
-    .icon-actions { display: flex; gap: 4px; }
+    .icon-actions { display: flex; gap: 4px; align-items: center; }
     .icon-btn {
       background: transparent;
       color: var(--muted);
       border: 1px solid var(--border);
       border-radius: 4px;
-      padding: 2px 7px;
+      padding: 3px 7px;
       font-size: 11px;
       cursor: pointer;
     }
     .icon-btn:hover { color: var(--vscode-foreground); background: var(--surface); }
+    .icon-btn.danger-hover:hover { color: #f87171; border-color: rgba(239,68,68,0.45); }
+
+    .session-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .session-row {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+    .session-row select {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      background: var(--card-bg);
+      padding: 4px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-radius: 5px;
+      padding: 5px 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tab-btn:hover { color: var(--vscode-foreground); background: var(--surface); }
+    .tab-btn.active {
+      background: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+    }
 
     h3 {
       margin: 0;
@@ -240,6 +503,7 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      flex-wrap: wrap;
     }
     .alert {
       border-radius: 8px;
@@ -258,9 +522,10 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     .alert-body { font-family: var(--vscode-editor-font-family); font-size: 11px; white-space: pre-wrap; word-break: break-word; }
 
     .row { display: flex; gap: 6px; align-items: center; }
+    .row.wrap { flex-wrap: wrap; }
     .col { display: flex; flex-direction: column; gap: 6px; }
     label { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-    select, textarea {
+    select, textarea, input[type="text"] {
       width: 100%;
       background: var(--vscode-input-background);
       color: var(--vscode-input-foreground);
@@ -270,16 +535,22 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       font-family: inherit;
       font-size: 12px;
     }
-    select:focus, textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
-    textarea { min-height: 68px; resize: vertical; }
+    select:focus, textarea:focus, input[type="text"]:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+    textarea { min-height: 64px; resize: vertical; }
+    textarea.mono-editor {
+      font-family: var(--vscode-editor-font-family);
+      font-size: 11.5px;
+      min-height: 250px;
+      line-height: 1.45;
+    }
     button {
       background: var(--vscode-button-background);
       color: var(--vscode-button-foreground);
       border: none;
       border-radius: 5px;
-      padding: 5px 11px;
+      padding: 5px 10px;
       cursor: pointer;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 500;
     }
     button:hover { background: var(--vscode-button-hoverBackground); }
@@ -294,6 +565,7 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       border: 1px solid rgba(239,68,68,0.35);
     }
     button.danger:hover { background: rgba(239,68,68,0.28); }
+    button.sm { padding: 3px 8px; font-size: 11px; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
 
     .badge {
@@ -387,14 +659,42 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       background: rgba(0,0,0,0.22);
       border: 1px solid var(--border);
       border-radius: 4px;
-      padding: 6px;
+      padding: 7px;
       font-family: var(--vscode-editor-font-family);
       font-size: 10.5px;
-      max-height: 120px;
+      max-height: 180px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .subtask-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .subtask-instructions {
+      font-size: 11.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--vscode-foreground);
+    }
+    .eval-card {
+      border: 1px solid var(--border);
+      border-left-width: 3px;
+      border-radius: 6px;
+      padding: 9px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .eval-card.approved { border-left-color: var(--ok); }
+    .eval-card.rejected { border-left-color: var(--warn); }
+
     .meter-bar {
       height: 8px;
       border-radius: 999px;
@@ -404,18 +704,41 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     }
     .meter-low { background: var(--low-badge); height: 100%; transition: width 0.25s ease; }
     .meter-high { background: var(--high-badge); height: 100%; transition: width 0.25s ease; }
-    .file-link {
+    .file-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 5px 7px;
+      gap: 6px;
+      padding: 4px 7px;
       border-radius: 4px;
-      cursor: pointer;
       font-family: var(--vscode-editor-font-family);
       font-size: 11px;
-      border: 1px solid transparent;
+      border: 1px solid var(--border);
+      background: rgba(128,128,128,0.04);
     }
-    .file-link:hover { background: var(--vscode-list-hoverBackground); border-color: var(--border); }
+    .file-row-main {
+      flex: 1;
+      min-width: 0;
+      cursor: pointer;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-row-main:hover { text-decoration: underline; color: var(--accent); }
+    .status-char { font-weight: 700; margin-right: 4px; }
+    .status-char.A { color: var(--ok); }
+    .status-char.M { color: var(--warn); }
+    .status-char.D { color: var(--err); }
+
+    .inline-drawer {
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
 
     .filter-pills { display: flex; gap: 4px; flex-wrap: wrap; }
     .pill-btn {
@@ -429,7 +752,7 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     }
     .pill-btn.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
     .logs {
-      max-height: 210px;
+      max-height: 190px;
       overflow-y: auto;
       font-family: var(--vscode-editor-font-family);
       font-size: 11px;
@@ -440,6 +763,16 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     .log-line { line-height: 1.4; word-break: break-word; display: flex; gap: 5px; align-items: baseline; }
     .log-ts { color: var(--muted); font-size: 9.5px; flex-shrink: 0; }
     .muted { color: var(--muted); font-size: 11px; }
+    .link-btn {
+      background: none;
+      border: none;
+      color: var(--accent);
+      padding: 0;
+      font-size: 11px;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    .link-btn:hover { background: none; opacity: 0.85; }
     details > summary { cursor: pointer; font-size: 11px; color: var(--muted); user-select: none; }
     ul.compact { margin: 4px 0 0 16px; padding: 0; font-size: 11px; }
     ul.compact li { margin-bottom: 2px; }

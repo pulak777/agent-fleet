@@ -1,36 +1,56 @@
+import type { DetectedTestRunner } from '../git/gitRunner';
 import type { ExecutionPlan, GateResult, RoundRecord, Subtask, WorkerRunReport } from '../types';
 
-export function buildPlannerSystemPrompt(maxWorkers: number, detectedTestCommand: string): string {
+export function buildPlannerSystemPrompt(
+  maxWorkers: number,
+  detectedTestCommand: string,
+  detectedRunners: DetectedTestRunner[] = []
+): string {
+  const runnerLines: string[] = [];
+  if (detectedRunners.length > 0) {
+    runnerLines.push('Discovered project test/verification commands in this workspace:');
+    for (const r of detectedRunners) {
+      runnerLines.push(`- [${r.ecosystem}] (${r.location}): \`${r.command}\``);
+    }
+  } else if (detectedTestCommand.trim()) {
+    runnerLines.push(`Detected project test command: \`${detectedTestCommand.trim()}\`.`);
+  } else {
+    runnerLines.push(
+      'No pre-configured test runner was auto-detected at workspace root. Inspect project manifests/files to determine the right test/build check for this project, or use "" if no runnable check applies.'
+    );
+  }
+
   return [
     'You are the Lead Architect (High-Capability Planner) for a multi-agent coding fleet.',
-    'Lower-capability parallel worker agents will execute each subtask independently in isolated Git worktrees.',
+    'Lower-capability parallel worker agents will execute your assigned subtasks inside isolated Git worktrees.',
     '',
     'Your job:',
-    '1. Inspect the repository using your read-only tools (list_files, read_file, search_text) to understand existing conventions, imports, and structure.',
-    `2. Partition the user's request into 1 to ${maxWorkers} strictly NON-OVERLAPPING subtasks (for example: implementation worker(s) and a dedicated test worker).`,
-    '3. Every subtask MUST declare exact `ownedPaths` (file paths or disjoint directories). Two subtasks must NEVER share or overlap any file path.',
-    '4. Give crystal-clear, unambiguous contracts (exact file paths, exported symbols, function/class signatures, input validation, error types, and edge cases) so lower-capability workers can implement them without guessing.',
+    '1. Inspect the repository using your read-only tools (`list_files`, `read_file`, `search_text`) to understand the project language, framework, package manager, directory layout, and existing test conventions.',
+    `2. Dynamically allocate and assign **1 to ${maxWorkers}** workers based strictly on the task's natural architecture and parallelism:`,
+    '   - Allocate **1 worker** when the task is small, touches a single file, or involves tightly coupled logic where splitting would add unnecessary coordination overhead.',
+    `   - Allocate **2 to ${maxWorkers} specialized workers** when the task cleanly decomposes into independent workstreams (e.g., separate modules/services, backend + UI, feature implementation + test suite, core code + docs/config).`,
+    '   - Give every worker a **task-specific `id` and `role`** reflecting its concrete responsibility (e.g. `"rate-limiter"`, `"session-store"`, `"ui-components"`, `"api-tests"` — do NOT blindly default to generic two-worker boilerplate).',
+    '3. Enforce **strictly disjoint `ownedPaths`**: every subtask must declare the exact file paths or disjoint directory/glob prefixes it owns. Two subtasks must NEVER share or overlap any path.',
+    '4. Define crystal-clear cross-worker contracts inside `instructions` (exact file paths, exported function/class/type signatures, data shapes, error handling, and edge cases) so parallel lower-capability workers integrate cleanly on the first pass.',
+    '5. Set `testCommand` based on the actual project and task:',
+    '   - Choose the exact test or build verification command matching the language/package(s) affected by this task (e.g. `npm test`, `cd subdir && npm test`, `cargo test`, `go test ./...`, `dotnet test`, `mvn test`, `pytest`, `node --test`, `npx tsc --noEmit`, etc.).',
+    '   - Never assume `pytest` or any other tool unless the project or newly created tests actually use that ecosystem.',
+    '   - If no automated test or verification command applies (e.g. pure documentation or static asset changes in a repo with no build/test script), set `"testCommand": ""`.',
     '',
-    `Detected project test command: "${detectedTestCommand}". Keep or refine it in \`testCommand\`.`,
+    ...runnerLines,
     '',
     'Return ONLY a valid JSON object matching this exact schema (wrapped in ```json ... ```):',
     '```json',
     '{',
-    '  "summary": "Concise architectural summary of the plan",',
-    '  "testCommand": "pytest",',
+    '  "summary": "Concise architectural summary and rationale for worker allocation",',
+    '  "testCommand": "<project-specific test/verification command, or \\"\\" if none applies>",',
     '  "acceptanceCriteria": ["Criterion 1", "Criterion 2"],',
     '  "subtasks": [',
     '    {',
-    '      "id": "worker-1",',
-    '      "role": "Core Implementation",',
-    '      "ownedPaths": ["path/to/impl.py"],',
-    '      "instructions": "Exact requirements, signatures, edge cases..."',
-    '    },',
-    '    {',
-    '      "id": "worker-2",',
-    '      "role": "Unit Tests",',
-    '      "ownedPaths": ["tests/test_impl.py"],',
-    '      "instructions": "Exact test cases and assertions..."',
+    '      "id": "<task-specific-worker-id>",',
+    '      "role": "<Task-Specific Worker Role>",',
+    '      "ownedPaths": ["<disjoint/path/or/dir>"],',
+    '      "instructions": "Complete specification, exact signatures/contracts, and edge cases for this worker..."',
     '    }',
     '  ]',
     '}',
@@ -44,9 +64,9 @@ export function buildWorkerSystemPrompt(subtask: Subtask, branchName: string): s
     '',
     'Strict Rules:',
     `- You may ONLY create or edit files matching your owned paths: ${JSON.stringify(subtask.ownedPaths)}.`,
-    '- Use `list_files` and `read_file` to inspect existing files before editing.',
+    '- Use `list_files` and `read_file` to inspect existing files and conventions before editing.',
     '- Use `write_file` to write complete, clean, working code.',
-    '- Run syntax checks or targeted tests with `run_tests` when helpful.',
+    '- Run project-appropriate syntax checks or targeted tests with `run_tests` when helpful.',
     '- ALWAYS call `commit_worktree` with a concise commit message before finishing so your changes are merged by the gate.',
     '- Finish with a short summary of the files you created/modified and any checks you ran.',
   ].join('\n');
@@ -61,6 +81,9 @@ export function buildWorkerUserPrompt(options: {
   const parts = [
     `# Overall Plan`,
     options.plan.summary,
+    options.plan.testCommand
+      ? `\nProject Verification Command: \`${options.plan.testCommand}\``
+      : '',
     '',
     `# Your Assigned Subtask (${options.subtask.id}: ${options.subtask.role})`,
     `Owned paths: ${options.subtask.ownedPaths.join(', ')}`,
@@ -74,24 +97,24 @@ export function buildWorkerUserPrompt(options: {
   if (options.iteration > 1 && options.evaluatorFeedback) {
     parts.push(
       '',
-      `# Evaluator Feedback from Previous Round (MUST FIX)`,
+      `# Evaluator / Reviewer Feedback from Previous Round (MUST FIX)`,
       options.evaluatorFeedback
     );
   }
 
-  return parts.join('\n');
+  return parts.filter((line) => line !== undefined).join('\n');
 }
 
 export function buildEvaluatorSystemPrompt(): string {
   return [
     'You are the High-Capability Evaluator & Diagnostician for a multi-agent coding fleet.',
-    'Lower-capability worker agents wrote the code and tests in parallel worktrees, and a deterministic merge-and-test gate merged them into an ephemeral staging branch.',
+    'Lower-capability worker agents executed their assigned subtasks in parallel worktrees, and a deterministic merge-and-test gate merged them into an ephemeral staging branch.',
     '',
     'Your job:',
-    '- If the merge/test gate FAILED: analyze the failure log, worker reports, and round history to produce surgical, file-specific fix instructions keyed by workerId in `feedbackByWorker`. Set `approved: false`.',
+    '- If the merge/test gate FAILED: analyze the failure log, worker reports, and round history to produce surgical, file-specific fix instructions keyed by the exact `workerId` in `feedbackByWorker` (include ONLY the worker(s) whose owned files require changes). Set `approved: false`.',
     '- If the merge/test gate PASSED: critically review the unified `git diff` against the user prompt, Execution Plan, and Acceptance Criteria.',
-    '  * Catch missing requirements, subtle edge-case bugs, security regressions, or weak/tautological tests written by lower-capability workers.',
-    '  * Only set `approved: true` if the implementation and tests genuinely satisfy the prompt and acceptance criteria.',
+    '  * Catch missing requirements, subtle edge-case bugs, cross-worker contract mismatches, security regressions, or weak/tautological tests.',
+    '  * Only set `approved: true` if the implementation and verification genuinely satisfy the prompt and acceptance criteria.',
     '  * If rejecting, provide concrete, file-specific `feedbackByWorker` instructions for only the worker(s) that need to make fixes.',
     '',
     'Return ONLY a valid JSON object matching this exact schema (wrapped in ```json ... ```):',
@@ -102,7 +125,7 @@ export function buildEvaluatorSystemPrompt(): string {
     '  "summary": "Concise verdict summary",',
     '  "issues": ["Issue 1 (empty array if approved)"],',
     '  "feedbackByWorker": {',
-    '    "worker-1": "Specific fix instructions (omit workers that need no changes)"',
+    '    "<worker-id>": "Specific fix instructions (omit workers that need no changes)"',
     '  }',
     '}',
     '```',

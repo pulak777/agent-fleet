@@ -112,7 +112,11 @@ export function makeWorkerTools(options: WorkerToolsOptions): AgentToolDefinitio
       inputSchema: {
         type: 'object',
         properties: {
-          command: { type: 'string', description: 'Shell command to run (e.g. pytest, npm test).' },
+          command: {
+            type: 'string',
+            description:
+              'Shell command matching the project ecosystem (e.g. npm test, cargo test, go test, dotnet test, etc.).',
+          },
         },
         required: ['command'],
       },

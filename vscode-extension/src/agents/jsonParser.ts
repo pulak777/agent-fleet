@@ -62,9 +62,15 @@ export function parseExecutionPlan(
     ? data.acceptanceCriteria.map((c) => String(c).trim()).filter(Boolean)
     : [];
 
+  let testCommand = fallbackTestCommand.trim();
+  if (typeof data.testCommand === 'string') {
+    const rawCmd = data.testCommand.trim();
+    testCommand = /^(none|n\/a|null)$/i.test(rawCmd) ? '' : rawCmd;
+  }
+
   return {
     summary: String(data.summary || 'Parallel execution plan').trim(),
-    testCommand: String(data.testCommand || fallbackTestCommand).trim() || fallbackTestCommand,
+    testCommand,
     acceptanceCriteria,
     subtasks,
   };

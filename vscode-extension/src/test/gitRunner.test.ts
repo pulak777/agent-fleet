@@ -2,9 +2,9 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectBaseBranch, runGit } from '../git/gitRunner';
+import { detectBaseBranch, detectProjectTestProfile, detectTestCommand, runGit } from '../git/gitRunner';
 
-describe('detectBaseBranch', () => {
+describe('detectBaseBranch & detectProjectTestProfile', () => {
   const tempDirs: string[] = [];
 
   async function makeTempDir(prefix: string): Promise<string> {
@@ -44,5 +44,43 @@ describe('detectBaseBranch', () => {
     // Detach HEAD — should still resolve 'develop' instead of failing
     await runGit(dir, ['checkout', '--detach', 'HEAD'], { check: true });
     expect(await detectBaseBranch(dir)).toBe('develop');
+  });
+
+  it('never falls back to pytest on empty or non-Python projects and detects ecosystem & subproject runners', async () => {
+    // 1. Empty repo -> '' (no hardcoded pytest!)
+    const emptyDir = await makeTempDir('fleet-notests-');
+    await fs.writeFile(path.join(emptyDir, 'index.html'), '<h1>Hello</h1>', 'utf8');
+    expect(await detectTestCommand(emptyDir)).toBe('');
+
+    // 2. npm init -y repo with placeholder test script + tsconfig -> falls back to tsc --noEmit, NOT pytest
+    const tsDir = await makeTempDir('fleet-ts-');
+    await fs.writeFile(
+      path.join(tsDir, 'package.json'),
+      JSON.stringify({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }),
+      'utf8'
+    );
+    await fs.writeFile(path.join(tsDir, 'tsconfig.json'), '{}', 'utf8');
+    expect(await detectTestCommand(tsDir)).toBe('npx tsc --noEmit');
+
+    // 3. Monorepo / subfolder project (e.g. vscode-extension/package.json with pnpm)
+    const monoDir = await makeTempDir('fleet-mono-');
+    const subDir = path.join(monoDir, 'web-app');
+    await fs.mkdir(subDir, { recursive: true });
+    await fs.writeFile(path.join(subDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.writeFile(
+      path.join(subDir, 'package.json'),
+      JSON.stringify({ scripts: { test: 'vitest run' } }),
+      'utf8'
+    );
+    const profile = await detectProjectTestProfile(monoDir);
+    expect(profile.defaultCommand).toBe('cd web-app && pnpm test');
+    expect(profile.detectedRunners).toEqual([
+      { location: 'web-app', command: 'cd web-app && pnpm test', ecosystem: 'node' },
+    ]);
+
+    // 4. Rust & Go projects
+    const rustDir = await makeTempDir('fleet-rust-');
+    await fs.writeFile(path.join(rustDir, 'Cargo.toml'), '[package]\nname = "demo"\n', 'utf8');
+    expect(await detectTestCommand(rustDir)).toBe('cargo test');
   });
 });

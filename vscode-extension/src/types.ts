@@ -95,6 +95,7 @@ export interface TelemetrySnapshot {
 export type FleetPhase =
   | 'idle'
   | 'planning'
+  | 'plan_ready'
   | 'workers_running'
   | 'merge_gate'
   | 'evaluating'
@@ -103,6 +104,65 @@ export type FleetPhase =
   | 'halted'
   | 'cancelled'
   | 'error';
+
+export type SessionChangesStatus = 'none' | 'staged' | 'merged' | 'applied' | 'discarded';
+
+export interface PersistedWorktreeInfo {
+  runId: string;
+  repoDir: string;
+  baseBranch: string;
+  baseCommit: string;
+  runRootDir: string;
+  stagingBranch: string;
+  stagingWorktreePath: string;
+}
+
+export interface EvalReportRecord {
+  id: string;
+  runNumber: number;
+  iteration: number;
+  timestamp: string;
+  gateSucceeded: boolean;
+  gateSummary: string;
+  failureLog: string;
+  verdict: EvalVerdict;
+  changedFiles: ChangedFileSummary[];
+  evaluatorModelId?: string;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface FleetSession {
+  sessionId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  workspaceRoot: string;
+  runCount: number;
+  changesStatus: SessionChangesStatus;
+  worktree: PersistedWorktreeInfo | null;
+  planMarkdown: string;
+  planFilePath: string | null;
+  evalMarkdown: string;
+  evalFilePath: string | null;
+  evalReports: EvalReportRecord[];
+  runState: FleetRunState;
+}
+
+export interface FleetSessionSummary {
+  sessionId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  phase: FleetPhase;
+  prompt: string;
+  changedFilesCount: number;
+  changesStatus: SessionChangesStatus;
+  hasPlan: boolean;
+  evalCount: number;
+  lastScore: number | null;
+  lastApproved: boolean | null;
+}
 
 export interface ActivityLogEntry {
   timestamp: string;

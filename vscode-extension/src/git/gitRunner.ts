@@ -35,6 +35,17 @@ export class GitError extends Error {
   }
 }
 
+export interface DetectedTestRunner {
+  location: string;
+  command: string;
+  ecosystem: string;
+}
+
+export interface ProjectTestProfile {
+  defaultCommand: string;
+  detectedRunners: DetectedTestRunner[];
+}
+
 export async function runGit(
   cwd: string,
   args: string[],
@@ -227,34 +238,354 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
-export async function detectTestCommand(repoDir: string, configuredOverride?: string): Promise<string> {
-  if (configuredOverride && configuredOverride.trim()) {
-    return configuredOverride.trim();
+async function readTextIfExists(p: string): Promise<string> {
+  try {
+    return await fs.readFile(p, 'utf8');
+  } catch {
+    return '';
   }
-  if (await fileExists(path.join(repoDir, 'package.json'))) {
+}
+
+function prefixDirCommand(relDir: string, cmd: string): string {
+  if (!relDir || relDir === '.') {
+    return cmd;
+  }
+  const safeRel = relDir.includes(' ') ? `"${relDir}"` : relDir;
+  return `cd ${safeRel} && ${cmd}`;
+}
+
+async function detectNodePackageManager(dir: string): Promise<'pnpm' | 'yarn' | 'bun' | 'npm'> {
+  if (await fileExists(path.join(dir, 'pnpm-lock.yaml'))) {
+    return 'pnpm';
+  }
+  if (await fileExists(path.join(dir, 'yarn.lock'))) {
+    return 'yarn';
+  }
+  if ((await fileExists(path.join(dir, 'bun.lockb'))) || (await fileExists(path.join(dir, 'bun.lock')))) {
+    return 'bun';
+  }
+  return 'npm';
+}
+
+async function detectRunnerInDirectory(
+  dirPath: string,
+  relDir: string
+): Promise<DetectedTestRunner | null> {
+  const loc = relDir || '.';
+
+  // 1. Node / TypeScript / JavaScript
+  const pkgJsonPath = path.join(dirPath, 'package.json');
+  if (await fileExists(pkgJsonPath)) {
     try {
-      const pkg = JSON.parse(await fs.readFile(path.join(repoDir, 'package.json'), 'utf8')) as {
+      const pkg = JSON.parse(await fs.readFile(pkgJsonPath, 'utf8')) as {
         scripts?: Record<string, string>;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
       };
+      const pm = await detectNodePackageManager(dirPath);
+      const execPrefix = pm === 'npm' ? 'npx' : pm;
+      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+
       if (pkg.scripts?.test && !pkg.scripts.test.includes('no test specified')) {
-        return 'npm test';
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${pm} test`),
+          ecosystem: 'node',
+        };
+      }
+      if (deps.vitest) {
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${execPrefix} vitest run`),
+          ecosystem: 'node',
+        };
+      }
+      if (deps.jest) {
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${execPrefix} jest`),
+          ecosystem: 'node',
+        };
+      }
+      if (deps.mocha) {
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${execPrefix} mocha`),
+          ecosystem: 'node',
+        };
+      }
+      if (pkg.scripts?.typecheck) {
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${pm} run typecheck`),
+          ecosystem: 'node',
+        };
+      }
+      if (await fileExists(path.join(dirPath, 'tsconfig.json'))) {
+        return {
+          location: loc,
+          command: prefixDirCommand(relDir, `${execPrefix} tsc --noEmit`),
+          ecosystem: 'typescript',
+        };
       }
     } catch {
       // ignore malformed package.json
     }
   }
+
+  // 2. Rust
+  if (await fileExists(path.join(dirPath, 'Cargo.toml'))) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'cargo test'),
+      ecosystem: 'rust',
+    };
+  }
+
+  // 3. Go
+  if (await fileExists(path.join(dirPath, 'go.mod'))) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'go test ./...'),
+      ecosystem: 'go',
+    };
+  }
+
+  // 4. JVM (Maven / Gradle)
+  if (await fileExists(path.join(dirPath, 'pom.xml'))) {
+    const hasWrapper = await fileExists(path.join(dirPath, 'mvnw'));
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, hasWrapper ? './mvnw test' : 'mvn test'),
+      ecosystem: 'maven',
+    };
+  }
   if (
-    (await fileExists(path.join(repoDir, 'pyproject.toml'))) ||
-    (await fileExists(path.join(repoDir, 'pytest.ini'))) ||
-    (await fileExists(path.join(repoDir, 'requirements.txt')))
+    (await fileExists(path.join(dirPath, 'build.gradle'))) ||
+    (await fileExists(path.join(dirPath, 'build.gradle.kts')))
   ) {
-    return 'pytest';
+    const hasWrapper = await fileExists(path.join(dirPath, 'gradlew'));
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, hasWrapper ? './gradlew test' : 'gradle test'),
+      ecosystem: 'gradle',
+    };
   }
-  if (await fileExists(path.join(repoDir, 'Cargo.toml'))) {
-    return 'cargo test';
+
+  // 5. Python (inspect project config rather than blindly assuming pytest)
+  const hasPytestIni =
+    (await fileExists(path.join(dirPath, 'pytest.ini'))) ||
+    (await fileExists(path.join(dirPath, 'conftest.py')));
+  const pyprojectText = await readTextIfExists(path.join(dirPath, 'pyproject.toml'));
+  const reqText = await readTextIfExists(path.join(dirPath, 'requirements.txt'));
+  const setupCfgText = await readTextIfExists(path.join(dirPath, 'setup.cfg'));
+
+  if (
+    hasPytestIni ||
+    /\bpytest\b/i.test(pyprojectText) ||
+    /\bpytest\b/i.test(reqText) ||
+    /\[tool:pytest\]/i.test(setupCfgText)
+  ) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'pytest'),
+      ecosystem: 'python',
+    };
   }
-  if (await fileExists(path.join(repoDir, 'go.mod'))) {
-    return 'go test ./...';
+  if (await fileExists(path.join(dirPath, 'manage.py'))) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'python3 manage.py test'),
+      ecosystem: 'python-django',
+    };
   }
-  return 'pytest';
+  if (pyprojectText || reqText || (await fileExists(path.join(dirPath, 'setup.py')))) {
+    if (
+      (await fileExists(path.join(dirPath, 'tests'))) ||
+      (await fileExists(path.join(dirPath, 'test')))
+    ) {
+      return {
+        location: loc,
+        command: prefixDirCommand(relDir, 'python3 -m unittest discover'),
+        ecosystem: 'python',
+      };
+    }
+  }
+
+  // 6. .NET / C# / F#
+  try {
+    const entries = await fs.readdir(dirPath);
+    if (entries.some((e) => /\.(sln|csproj|fsproj)$/i.test(e))) {
+      return {
+        location: loc,
+        command: prefixDirCommand(relDir, 'dotnet test'),
+        ecosystem: 'dotnet',
+      };
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+
+  // 7. Ruby / PHP / Elixir / Swift / Dart / Makefile
+  if (await fileExists(path.join(dirPath, 'Gemfile'))) {
+    if (await fileExists(path.join(dirPath, 'spec'))) {
+      return {
+        location: loc,
+        command: prefixDirCommand(relDir, 'bundle exec rspec'),
+        ecosystem: 'ruby',
+      };
+    }
+    if (await fileExists(path.join(dirPath, 'test'))) {
+      return {
+        location: loc,
+        command: prefixDirCommand(relDir, 'bundle exec rake test'),
+        ecosystem: 'ruby',
+      };
+    }
+  }
+  if (
+    (await fileExists(path.join(dirPath, 'composer.json'))) &&
+    ((await fileExists(path.join(dirPath, 'phpunit.xml'))) ||
+      (await fileExists(path.join(dirPath, 'phpunit.xml.dist'))))
+  ) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, './vendor/bin/phpunit'),
+      ecosystem: 'php',
+    };
+  }
+  if (await fileExists(path.join(dirPath, 'mix.exs'))) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'mix test'),
+      ecosystem: 'elixir',
+    };
+  }
+  if (await fileExists(path.join(dirPath, 'Package.swift'))) {
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, 'swift test'),
+      ecosystem: 'swift',
+    };
+  }
+  if (await fileExists(path.join(dirPath, 'pubspec.yaml'))) {
+    const pubspec = await readTextIfExists(path.join(dirPath, 'pubspec.yaml'));
+    return {
+      location: loc,
+      command: prefixDirCommand(relDir, /\bflutter\s*:/i.test(pubspec) ? 'flutter test' : 'dart test'),
+      ecosystem: 'dart',
+    };
+  }
+  if (await fileExists(path.join(dirPath, 'Makefile'))) {
+    const makefile = await readTextIfExists(path.join(dirPath, 'Makefile'));
+    if (/^test\s*:/m.test(makefile)) {
+      return {
+        location: loc,
+        command: prefixDirCommand(relDir, 'make test'),
+        ecosystem: 'make',
+      };
+    }
+  }
+
+  return null;
+}
+
+const IGNORED_SUBPROJECT_DIRS = new Set([
+  '.git',
+  '.github',
+  '.vscode',
+  '.idea',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'target',
+  'vendor',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'assets',
+  'media',
+  'docs',
+]);
+
+/**
+ * Inspects the workspace root and immediate subprojects (monorepo packages/apps/subfolders)
+ * to discover project-native test commands without any hardcoded language fallback.
+ */
+export async function detectProjectTestProfile(
+  repoDir: string,
+  configuredOverride?: string
+): Promise<ProjectTestProfile> {
+  if (configuredOverride && configuredOverride.trim()) {
+    const trimmed = configuredOverride.trim();
+    return {
+      defaultCommand: trimmed,
+      detectedRunners: [{ location: '.', command: trimmed, ecosystem: 'configured' }],
+    };
+  }
+
+  const runners: DetectedTestRunner[] = [];
+  const rootRunner = await detectRunnerInDirectory(repoDir, '');
+  if (rootRunner) {
+    runners.push(rootRunner);
+  }
+
+  // Also scan immediate child directories (and monorepo containers like packages/*, apps/*, services/*)
+  try {
+    const topEntries = await fs.readdir(repoDir, { withFileTypes: true });
+    topEntries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of topEntries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || IGNORED_SUBPROJECT_DIRS.has(entry.name)) {
+        continue;
+      }
+      const subFull = path.join(repoDir, entry.name);
+      const subRunner = await detectRunnerInDirectory(subFull, entry.name);
+      if (subRunner) {
+        runners.push(subRunner);
+        continue;
+      }
+      if (['packages', 'apps', 'services', 'crates'].includes(entry.name)) {
+        const nestedEntries = await fs.readdir(subFull, { withFileTypes: true }).catch(() => []);
+        nestedEntries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const nested of nestedEntries) {
+          if (!nested.isDirectory() || nested.name.startsWith('.')) {
+            continue;
+          }
+          const nestedRel = `${entry.name}/${nested.name}`;
+          const nestedRunner = await detectRunnerInDirectory(
+            path.join(subFull, nested.name),
+            nestedRel
+          );
+          if (nestedRunner) {
+            runners.push(nestedRunner);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore directory scan errors
+  }
+
+  let defaultCommand = '';
+  if (rootRunner && runners.length === 1) {
+    defaultCommand = rootRunner.command;
+  } else if (!rootRunner && runners.length === 1) {
+    defaultCommand = runners[0].command;
+  } else if (rootRunner) {
+    defaultCommand = rootRunner.command;
+  }
+
+  return {
+    defaultCommand,
+    detectedRunners: runners,
+  };
+}
+
+export async function detectTestCommand(
+  repoDir: string,
+  configuredOverride?: string
+): Promise<string> {
+  const profile = await detectProjectTestProfile(repoDir, configuredOverride);
+  return profile.defaultCommand;
 }

@@ -1,323 +1,160 @@
-# Autonomous Hybrid Agent Fleet
+# Agent Fleet — Tiered Multi-Agent Coding Fleet for VS Code
 
-![Agent Fleet — Hybrid Local + Cloud Coding Agents](assets/social-preview.jpg)
+![Agent Fleet](assets/social-preview.jpg)
 
-A local-first, hybrid multi-agent coding system built with **Google ADK**, **LiteLLM Proxy**, **MLX**, and isolated **Git worktrees**.
-
-A cloud architect plans non-overlapping implementation and test tasks, two local coding workers execute in parallel inside separate Git worktrees, a deterministic (zero-LLM-token) merge-and-test gate merges and runs `pytest`, and a cloud diagnostician intervenes only when integration fails.
+A pure TypeScript **VS Code extension** that orchestrates a **tiered multi-agent coding pipeline** using VS Code's native Language Model API (`vscode.lm`) and isolated **Git worktrees** — keeping your active editor, working tree, and Source Control untouched while parallel agents build, merge, test, and evaluate changes across independent sessions.
 
 ---
 
-## Architecture & How It Works
+## Key Capabilities
 
-> For the offline prompt-optimization loop, see the [Train / Validation Hill-Climbing Flowchart](#run-train--validation-hill-climbing-optimization) below, and [SEQUENCE.md](SEQUENCE.md) for the full step-by-step sequence diagrams.
+- **Tiered Model Routing (`vscode.lm`)**: Pairs **High-Capability** frontier models for architectural planning & diff evaluation with **Lower-Capability / Fast** models for parallel code execution — offloading the bulk of coding tokens to fast, low-cost models while tracking exact token offload telemetry.
+- **Dynamic Task-Based Worker Allocation (`1..N`)**: Instead of a fixed worker split, the Planner inspects your repository and allocates **1 to `maxWorkers` specialized workers** sized to the task's real boundaries (e.g. 1 worker for a surgical single-file fix, or multiple domain-assigned workers such as `api-routes`, `ui-state`, and `integration-tests`) with strictly disjoint `ownedPaths` and explicit cross-worker contracts.
+- **Project-Aware Verification & Merge Gate (0 LLM Tokens)**: Auto-detects test and verification commands from your actual project and monorepo subdirectories (Node/`npm`/`pnpm`/`yarn`/`bun`, Vitest/Jest/Mocha/`tsc`, Rust `cargo test`, Go `go test`, JVM Maven/Gradle, `.NET` `dotnet test`, Python `pytest`/`unittest`/Django, Ruby, PHP, Elixir, Swift, Dart/Flutter, `Makefile`) — or skips shell tests cleanly when a task has no test suite.
+- **Multi-Session Pipeline Management**: Create, switch, rename, and delete independent sessions stored in VS Code extension metadata (`workspaceState`). Each session preserves its own `plan.md`, multi-round `eval-report.md`, telemetry, activity log, and isolated Git staging worktree across VS Code restarts.
+- **Editable `plan.md` & Post-Evaluation Iteration (Passing & Failing Scenarios)**:
+  - View and edit `plan.md` inline in the sidebar **or** open `<sessionDir>/plan.md` in VS Code (`Cmd/Ctrl+S` automatically validates disjoint file ownership and syncs back into the session).
+  - After **any** evaluation outcome (`Review Ready` or `Halted`), **Edit Plan & Execute** (0 Planner tokens), **Re-run Planning** with new guidance, or **Refine Staged Changes** with custom feedback directly on top of the session's staged worktree.
+- **Per-Session File Diffs & Granular Discard**: Inspect changed files side-by-side in VS Code's native diff editor, **discard individual files** (`✕`) or **discard all session changes**, promote a session's changes to a **new local Git branch**, **apply uncommitted** to your working tree, or **merge** into your base branch.
+
+---
+
+## Architecture & Pipeline Flow
 
 ```mermaid
 flowchart TD
-    User["User Prompt"] --> Planner["orchestrator_planner (Cloud LLM)"]
-    Planner -->|"execution_plan"| LoopStart["self_improvement_loop (LoopAgent, max N iters)"]
+    User["User Task / Session"] --> SessionStore["SessionStore\n(VS Code workspaceState + session artifacts)"]
+    SessionStore --> Planner["1. High-Capability Planner (vscode.lm)\nInspects repo, detects project test runner,\nallocates 1..N task-specific workers"]
+    Planner -->|"Saves & validates plan.md"| Worktrees["WorktreeManager\nCreates isolated worker + session staging worktrees"]
 
-    subgraph Loop["Refinement Loop"]
-        LoopStart --> Parallel["local_coding_fleet (ParallelAgent)"]
-        Parallel --> WorkerA["worker_a (Local MLX)\nbranch: agent/worker-a\nworktree: worktrees/worker-a"]
-        Parallel --> WorkerB["worker_b (Local MLX)\nbranch: agent/worker-b\nworktree: worktrees/worker-b"]
-        WorkerA --> Gate["git_merge_gate (Deterministic BaseAgent)"]
-        WorkerB --> Gate
-        Gate -->|"Green build:\nff-merge base branch,\nsync worktrees, escalate=True"| Done["Merged to Base Branch"]
-        Gate -->|"Merge conflict or\ntest failure/timeout"| Diag["orchestrator_diagnostician (Cloud LLM)"]
-        Diag -->|"review_feedback"| Parallel
+    subgraph Loop["Iterative Execution & Verification Loop (1..maxIterations)"]
+        Worktrees --> Workers["2. Parallel Low-Tier Workers (vscode.lm)\nSandboxed per worktree + strict ownedPaths guard"]
+        Workers --> Gate["3. Deterministic Merge & Test Gate (0 LLM Tokens)\nMerges worker branches into staging & runs project testCommand"]
+        Gate --> Eval["4. High-Capability Evaluator (vscode.lm)\nReviews unified git diff, acceptance criteria & test logs"]
+        Eval -->|"Changes requested:\ntargeted feedbackByWorker"| Workers
     end
 
-    Loop -->|"After loop cleanup"| Cleanup["post_loop_cleanup_callback\n(restore base branch, remove staging)"]
+    Eval -->|"Saves eval-report.md"| Review["Post-Evaluation Session State\n(Review Ready or Halted — staging worktree preserved)"]
+    Review -->|"Inspect diffs / Discard file(s) / Merge / Apply / Create Branch"| GitRepo["User Repository"]
+    Review -->|"Edit plan.md / Re-run Planner / Refine Changes"| Loop
 ```
-
-### Execution Flow
-
-1. **Planning (`orchestrator_planner`)**
-   - Uses the cloud `orchestrator` model (`gemini/gemini-4-carbon` via LiteLLM) to split the user's request into two non-overlapping subtasks:
-     - **Task A**: implementation files (`worker_a`)
-     - **Task B**: `pytest` test files (`worker_b`)
-   - Saves the specification into session state under `execution_plan`.
-
-2. **Loop State Reset (`reset_loop_state_callback`)**
-   - Runs before `self_improvement_loop` starts, resetting `loop_iteration`, `merge_succeeded`, `raw_failure_log`, and `review_feedback` so multi-turn sessions (such as `adk web`) never leak stale state.
-
-3. **Parallel Coding (`local_coding_fleet`)**
-   - Runs `worker_a` and `worker_b` concurrently via `ParallelAgent`.
-   - Both workers use the local `coder-local` model (`Qwen2.5-Coder-7B-Instruct-4bit` via MLX, serialized with `max_parallel_requests: 1` in LiteLLM and backed by `coder-cloud-fallback`).
-   - Each worker is locked to its own Git worktree (`worktrees/worker-a` and `worktrees/worker-b`) and commits to its own branch (`agent/worker-a` and `agent/worker-b`).
-
-4. **Deterministic Merge & Test Gate (`git_merge_gate`)**
-   - Uses **zero LLM tokens** and runs blocking Git/test subprocesses off the event loop via `asyncio.to_thread`.
-   - Auto-detects the repository's base branch (`main`, `master`, or current `HEAD`, unless overridden via `--base-branch` or `FLEET_BASE_BRANCH`).
-   - Creates a fresh `agent/integration-staging` branch from the base branch and merges both worker branches (`--no-ff`).
-   - Runs the integration test command (`pytest` by default).
-   - **On success**: fast-forwards the base branch, deletes `agent/integration-staging`, syncs both worker worktrees with the updated base branch, and emits `EventActions(escalate=True, state_delta=...)` to exit the loop.
-   - **On failure** (merge conflict, non-zero test exit, or timeout): aborts any conflict, restores the base branch, deletes `agent/integration-staging`, and records the error details in `raw_failure_log`.
-
-5. **Conditional Diagnosis (`orchestrator_diagnostician`)**
-   - Runs **only** when `merge_succeeded` is `False` (guarded by `skip_diagnostician_if_merged`).
-   - Reads `raw_failure_log` and writes targeted, file-specific fix instructions to `review_feedback` for the next loop iteration.
-
-6. **Post-Loop Cleanup (`post_loop_cleanup_callback`)**
-   - Ensures `workspace/` is checked out on the base branch and `agent/integration-staging` is removed.
-   - If `max_iterations` is exhausted without a green build, outputs a halt summary with the last failure log while leaving the base branch untouched.
 
 ---
 
-## Project Structure
+## Repository Structure
 
 ```text
 agent-fleet/
-├── fleet.py                    # CLI entrypoint & lazy `root_agent` export
-├── eval_cli.py                 # CLI for running benchmark evals & hill-climbing prompt optimization
-├── litellm_config.yaml         # LiteLLM proxy model routing, serialization & fallback config
-├── pyproject.toml              # Project metadata and Python >=3.10 dependencies
-├── README.md                   # This documentation
-├── SEQUENCE.md                 # Full Mermaid sequence diagrams & state lifecycle
-├── .vscode/
-│   └── settings.json           # Points editor Python interpreter to .venv
-├── agent_fleet/
-│   ├── __init__.py             # Package exports (`FleetConfig`, `load_config`, lazy `build_fleet` / `root_agent`)
-│   ├── config.py               # `FleetConfig` dataclass, `FLEET_*` env var loading, LiteLLM env defaults
-│   ├── git_utils.py            # Checked Git runner (`GitError`), base-branch detection, staging cleanup
-│   ├── tools.py                # Worktree-sandboxed tools for worker agents + path traversal guard
-│   ├── callbacks.py            # ADK lifecycle callbacks (state reset, skip diagnostician, post-loop cleanup)
-│   ├── plugins.py              # ADK `TraceCapturePlugin` logging live runs to `eval_runs/traces/`
-│   ├── merge_gate.py           # `GitMergeGateAgent` deterministic merge, test & promotion ADK node
-│   ├── agents.py               # Builders for planner, workers, diagnostician, and `build_fleet()`
-│   ├── prompts/                # ADK-style dedicated prompt & description modules per agent
-│   │   ├── __init__.py         # Re-exports all prompts, `PromptBundle`, and builders
-│   │   ├── bundle.py           # `PromptBundle` validation, loading, and writing winning prompts to disk
-│   │   ├── planner.py          # Lead Architect (`orchestrator_planner`) prompt & description
-│   │   ├── worker_a.py         # Worker A (implementation) prompt template & description
-│   │   ├── worker_b.py         # Worker B (pytest tests) prompt template & description
-│   │   ├── diagnostician.py    # Cloud Diagnostician prompt (reads plan, worker reports, round history & logs)
-│   │   └── optimizer.py        # Meta-optimizer prompt for hill-climbing prompt evolution
-│   └── evals/                  # Benchmark eval suite & hill-climbing optimizer
-│       ├── __init__.py         # Public eval & hill-climb exports
-│       ├── models.py           # Dataclasses for cases, round telemetry, proposals & reports
-│       ├── dataset.py          # 4 built-in benchmark tasks with hidden golden pytest suites
-│       ├── scoring.py          # Isolated temp Git repos, hidden golden pytest runner & composite scoring
-│       ├── runner.py           # Executes `build_fleet(..., prompts=bundle)` and captures full round outputs
-│       ├── optimizer.py        # `LiteLlmPromptImprover` proposing prompt edits from round outputs
-│       └── hill_climb.py       # Greedy hill-climbing loop with placeholder guards, tie-breaking & persistence
-├── tests/
-│   ├── test_agent_fleet.py           # Unit & Git-worktree integration tests for the core fleet
-│   └── test_evals_and_hill_climb.py  # Tests for PromptBundle, scoring, golden tests, round history & hill climb
-├── workspace/                  # Main Git repository where green builds are promoted
-└── worktrees/
-    ├── worker-a/               # Isolated Git worktree on branch `agent/worker-a`
-    └── worker-b/               # Isolated Git worktree on branch `agent/worker-b`
-```
-
-### What Each Module Does
-
-| File | Responsibility |
-| --- | --- |
-| `fleet.py` | Parses CLI arguments, runs the ADK `Runner` with `InMemorySessionService`, extracts all text parts from streamed ADK events, and lazily exposes `root_agent` for `adk web`. |
-| `agent_fleet/config.py` | Centralizes paths, branch names, model names, proxy URL/key, timeouts, and iteration limits in `FleetConfig`. Applies `OPENAI_API_BASE` / `OPENAI_API_KEY` via `os.environ.setdefault` so explicit user env vars are never overwritten. |
-| `agent_fleet/git_utils.py` | Wraps `git` commands with timeout and exit-code handling (`GitError`), detects whether the repo uses `main` or `master`, checks branch existence, aborts failed merges safely, and defines cache-exclusion pathspecs. |
-| `agent_fleet/tools.py` | Provides `resolve_safe_path()` and `make_worktree_tools()`, returning five tools locked to a worker's worktree: `write_file`, `read_file`, `list_files`, `run_tests`, and `commit_worktree`. |
-| `agent_fleet/callbacks.py` | Defines session state key constants and ADK callbacks: `reset_loop_state_callback`, `skip_diagnostician_if_merged`, and `make_post_loop_cleanup_callback`. |
-| `agent_fleet/merge_gate.py` | Implements `GitMergeGateAgent(BaseAgent)`: stages merges, runs the integration suite with timeout protection, promotes passing builds to the base branch, syncs worktrees, and publishes state updates via `EventActions(state_delta=...)`. |
-| `agent_fleet/agents.py` | Wires together `orchestrator_planner`, `worker_a`, `worker_b`, `local_coding_fleet`, `git_merge_gate`, `orchestrator_diagnostician`, `self_improvement_loop`, and `autonomous_hybrid_fleet`. |
-| `litellm_config.yaml` | Maps logical model aliases (`orchestrator`, `coder-local`, `coder-cloud-fallback`) to Gemini cloud models and the local MLX OpenAI-compatible server on port `8080`, with automatic fallback if local inference fails. |
-
----
-
-## Setup
-
-### 1. Create the Virtual Environment & Install Dependencies
-
-Requires **Python 3.10+** (tested with Python 3.13) and `uv`:
-
-```bash
-uv venv .venv --python 3.13
-uv pip install --python .venv/bin/python google-adk "litellm[proxy]" pytest mlx-lm
-source .venv/bin/activate
-```
-
-### 2. Set Your Gemini API Key
-
-LiteLLM uses `GEMINI_API_KEY` for `orchestrator` and `coder-cloud-fallback`:
-
-```bash
-export GEMINI_API_KEY="your-gemini-api-key"
-```
-
-### 3. Initialize `workspace/` and Worker Worktrees (First-Time Setup)
-
-If `workspace/` and `worktrees/` are not already initialized:
-
-```bash
-mkdir -p workspace worktrees
-git -C workspace init
-git -C workspace commit --allow-empty -m "chore: initial commit"
-git -C workspace worktree add -b agent/worker-a ../worktrees/worker-a
-git -C workspace worktree add -b agent/worker-b ../worktrees/worker-b
-```
-
-Verify the worktree layout:
-
-```bash
-git -C workspace worktree list
+├── README.md                                           # Project documentation
+├── assets/
+│   └── social-preview.jpg                              # Project banner image
+└── vscode-extension/
+    ├── package.json                                    # Extension manifest, commands, LM tools & settings
+    ├── esbuild.config.mjs                              # Bundles extension host (Node) & webview UI (Browser)
+    ├── tsconfig.json                                   # Strict TypeScript configuration
+    ├── vitest.config.ts                                # Vitest test runner configuration
+    ├── media/
+    │   └── fleet-icon.svg                              # Activity Bar icon
+    ├── webview-ui/
+    │   └── main.ts                                     # Multi-session sidebar UI (Pipeline, Plan.md, Eval, Changes)
+    └── src/
+        ├── extension.ts                                # Extension activation, commands & plan.md save sync
+        ├── types.ts                                    # Shared domain, session, plan, eval & telemetry types
+        ├── settings.ts                                 # Workspace configuration helpers
+        ├── agents/
+        │   ├── fleetOrchestrator.ts                    # Multi-session pipeline, replan, manual plan & refine engine
+        │   ├── plannerAgent.ts                         # High-tier Planner loop + disjoint path validation
+        │   ├── workerAgent.ts                          # Low-tier sandboxed Worker loop + auto-commit safety net
+        │   ├── evaluatorAgent.ts                       # High-tier Evaluator & failure diagnostician
+        │   ├── prompts.ts                              # System & user prompts for Planner, Workers & Evaluator
+        │   └── jsonParser.ts                           # Structured JSON extraction & schema validation
+        ├── sessions/
+        │   ├── sessionStore.ts                         # workspaceState persistence & markdown artifact writer
+        │   └── markdownArtifacts.ts                    # plan.md & eval-report.md serializer and round-trip parser
+        ├── git/
+        │   ├── gitRunner.ts                            # Checked Git runner & multi-ecosystem project test detector
+        │   ├── worktreeManager.ts                      # Per-session & per-worker Git worktrees + per-file discard
+        │   └── mergeGate.ts                            # Zero-token deterministic merge & project verification gate
+        ├── models/
+        │   ├── lmClient.ts                             # vscode.lm tool-calling client & token accounting
+        │   └── modelRegistry.ts                        # High-tier vs Low-tier model classification & selection
+        ├── tools/
+        │   ├── pathGuard.ts                            # Symlink-safe path sandbox & disjoint ownedPaths matcher
+        │   ├── plannerTools.ts                         # Read-only repo inspection tools (list, read, search)
+        │   ├── workerTools.ts                          # Worktree-locked write/read/list/run_tests/commit tools
+        │   └── fleetLmTools.ts                         # Chat tools (#fleetRun, #fleetPlan, #fleetReview, #fleetModels)
+        ├── ui/
+        │   ├── webviewProvider.ts                      # Sidebar WebviewViewProvider & message bridge
+        │   ├── diffReview.ts                           # Native vscode.diff virtual git provider, merge/apply/discard
+        │   ├── statusBar.ts                            # Live status bar item & offload tooltip
+        │   └── outputLogger.ts                         # Dedicated VS Code Output Channel logger
+        └── test/
+            ├── gitRunner.test.ts                       # Git base-branch & multi-ecosystem test detection tests
+            ├── markdownArtifacts.test.ts               # plan.md round-trip, overlap guard & eval-report.md tests
+            ├── modelRegistry.test.ts                   # Model tier classification & override tests
+            ├── pathGuard.test.ts                       # Path escape & worker file-ownership tests
+            ├── orchestrator.integration.test.ts        # End-to-end real Git worktree pipeline integration test
+            └── sessionsAndPostEval.integration.test.ts # Multi-session reload, file discard & post-eval workflow tests
 ```
 
 ---
 
-## How to Run
+## Getting Started
 
-Open three terminals with `.venv` activated (`source .venv/bin/activate`).
+### Prerequisites
+- **Node.js** `>= 20` and `npm`
+- **Git** installed on your `PATH`
+- **VS Code** `>= 1.95.0` with at least one `vscode.lm` provider signed in (e.g. GitHub Copilot Chat)
 
-### Terminal 1 — Start the Local MLX Model Server
-
-```bash
-python -m mlx_lm.server \
-  --model mlx-community/Qwen2.5-Coder-7B-Instruct-4bit \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --max-tokens 4096
-```
-
-### Terminal 2 — Start the LiteLLM Proxy
+### Install, Build & Run Tests
 
 ```bash
-export GEMINI_API_KEY="your-gemini-api-key"
-litellm --config litellm_config.yaml --host 127.0.0.1 --port 4000
+cd vscode-extension
+npm install
+npm run typecheck
+npm run build
+npm test
 ```
 
-### Terminal 3 — Run the Agent Fleet
+### Launch in Extension Development Host or Package `.vsix`
 
-**Default prompt** (creates `math_utils.py` + `test_math_utils.py`):
+- **Development Host**: Open `vscode-extension/` in VS Code and press **F5**.
+- **Build `.vsix` Package**:
+  ```bash
+  cd vscode-extension
+  npm run package
+  ```
+  Then install the generated `.vsix` in VS Code via **Extensions → `...` → Install from VSIX...**.
 
-```bash
-python fleet.py
-```
+---
 
-**Custom prompt & CLI options:**
+## Using Agent Fleet in VS Code
 
-```bash
-python fleet.py "Create a CLI CSV parser in csv_tool.py with tests in test_csv_tool.py" \
-  --max-iterations 5 \
-  --test-command "pytest -q" \
-  --base-branch master
-```
+### 1. Sidebar Dashboard (**Agent Fleet** icon in Activity Bar)
+- **Sessions Bar**: Create (`+ New Session`), switch, rename (`✎`), or delete (`🗑`) sessions. Switching sessions switches the active pipeline state, `plan.md`, evaluation reports, and staged file changes immediately.
+- **Four Session Views**:
+  1. **`Pipeline`**: Configure High/Low tier models, submit tasks (`Run Fleet` or `Plan Only`), watch live worker lanes and token offload %, and trigger post-evaluation actions.
+  2. **`Plan.md`**: View subtasks and `ownedPaths`, edit `plan.md` inline (or open `<sessionDir>/plan.md` in VS Code with auto-sync on save), re-run the Planner, or execute the current plan directly.
+  3. **`Eval`**: Browse every round's evaluation report (`eval-report.md`) including Gate pass/fail logs, Evaluator score, identified issues, and per-worker fix instructions.
+  4. **`Changes`**: Inspect every changed file in VS Code's native side-by-side diff view, discard individual files (`✕`) or all session changes, create a local Git branch, apply uncommitted to your working tree, or merge into your base branch.
 
-Available CLI flags:
+### 2. VS Code Chat Language Model Tools
+Reference Agent Fleet directly inside VS Code Chat:
+- `#fleetRun <task>` — Plan, execute across dynamically allocated parallel worktrees, verify, and evaluate.
+- `#fleetPlan <task>` — Generate and save `plan.md` without modifying files.
+- `#fleetReview` — Open side-by-side diffs for the active session's staged changes.
+- `#fleetModels` — Inspect configured High-tier and Low-tier `vscode.lm` models.
 
-| Flag | Default | Description |
+### 3. Extension Settings (`agentFleet.*`)
+
+| Setting | Default | Description |
 | --- | --- | --- |
-| `prompt` (positional) | Built-in `math_utils.py` task | Task instruction for the Lead Architect. |
-| `--max-iterations` | `3` | Maximum refinement loop iterations. |
-| `--test-command` | `pytest` | Integration test command run by `GitMergeGateAgent`. |
-| `--base-branch` | Auto-detected (`main` / `master`) | Target Git base branch for merging and promotion. |
-| `--session-id` | Random `run_<hex>` | Optional ADK session ID. |
-
-**Or run with ADK Web UI:**
-
-```bash
-adk web
-```
-
----
-
-## Configuration (Environment Variables)
-
-All defaults in `agent_fleet/config.py` can be overridden via environment variables:
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `FLEET_API_BASE` | `http://127.0.0.1:4000/v1` | LiteLLM proxy base URL (also respects `OPENAI_API_BASE`). |
-| `FLEET_API_KEY` | `sk-local-fleet-key` | LiteLLM proxy master key (also respects `OPENAI_API_KEY`). |
-| `FLEET_ORCHESTRATOR_MODEL` | `openai/orchestrator` | Model alias for planner and diagnostician. |
-| `FLEET_WORKER_MODEL` | `openai/coder-local` | Model alias for local coding workers. |
-| `FLEET_MAIN_REPO` | `./workspace` | Path to the main Git repository. |
-| `FLEET_WORKTREE_A` | `./worktrees/worker-a` | Path to Worker A's Git worktree. |
-| `FLEET_WORKTREE_B` | `./worktrees/worker-b` | Path to Worker B's Git worktree. |
-| `FLEET_BASE_BRANCH` | Auto-detected | Base branch name (e.g. `main` or `master`). |
-| `FLEET_STAGING_BRANCH` | `agent/integration-staging` | Ephemeral integration staging branch name. |
-| `FLEET_WORKER_A_BRANCH` | `agent/worker-a` | Worker A's Git branch. |
-| `FLEET_WORKER_B_BRANCH` | `agent/worker-b` | Worker B's Git branch. |
-| `FLEET_TEST_COMMAND` | `pytest` | Command run by the merge gate. |
-| `FLEET_WORKER_TEST_TIMEOUT` | `30` | Timeout (seconds) for worker `run_tests` calls. |
-| `FLEET_GATE_TEST_TIMEOUT` | `60` | Timeout (seconds) for merge gate test runs. |
-| `FLEET_MAX_ITERATIONS` | `3` | Maximum loop iterations before halting. |
-
----
-
-## Safety & Isolation Guarantees
-
-- **Strict worktree sandboxing**: `resolve_safe_path()` resolves symlinks and checks `target.relative_to(root)`, blocking `..` escapes, sibling-prefix bypasses, absolute paths, and `.git` modifications.
-- **No cache merge conflicts**: Subprocesses run with `PYTHONDONTWRITEBYTECODE=1`, and `commit_worktree` excludes `__pycache__`, `*.pyc`, `*.pyo`, and `.pytest_cache`.
-- **Timeout resilience**: Infinite loops or stalled test commands return structured failure/timeout diagnostics to the diagnostician instead of crashing the fleet.
-- **Atomic base branch**: The base branch is only fast-forwarded after both worker branches merge cleanly and the full test suite passes.
-
----
-
-## Running Evals & Hill-Climbing Optimization
-
-The `agent_fleet/evals/` package runs the fleet against isolated temporary Git repos + worktrees (leaving `./workspace` untouched) and grades each case using a composite score in `[0.0, 1.0]`:
-- **30%** Clean merge & worker test promotion
-- **10%** Required files created on the base branch
-- **45%** Hidden **golden `pytest` suite** pass rate (prevents Worker B from gaming weak tests)
-- **15%** Convergence efficiency (fewer loop iterations scores higher)
-
-### Run Benchmark Evals Once
-
-```bash
-# Run all 6 built-in eval cases (4 train + 2 held-out validation)
-.venv/bin/python eval_cli.py eval
-
-# Run only the held-out validation split, or specific cases
-.venv/bin/python eval_cli.py eval --split val
-.venv/bin/python eval_cli.py eval --cases math_utils,lru_cache --output eval_runs/baseline.json
-```
-
-### Run Train / Validation Hill-Climbing Optimization
-
-By default, `climb` separates the dataset into a **train split** (`math_utils`, `text_utils`, `lru_cache`, `intervals`) and a **held-out validation split** (`rate_limiter`, `graph_topo`):
-- The optimizer LLM **only sees training round outputs** to propose generalizable prompt edits (zero validation leakage).
-- Candidate prompts are **accepted or rejected strictly on the held-out validation score** so prompts that overfit training tasks are automatically rolled back.
-
-```mermaid
-flowchart TD
-    Base["Round 0: Evaluate Current Prompts\n(Train + Held-Out Validation)"] --> Loop{"Rounds 1..N\n(Stop at target_score or patience)"}
-    Loop --> Propose["LiteLlmPromptImprover\n(Sees Train Outputs Only)"]
-    Propose --> Validate{"Validate ADK\nPlaceholders?"}
-    Validate -->|"Invalid"| Reject["Reject & Log Round"]
-    Validate -->|"Valid"| Eval["Evaluate Candidate in Temp Git Repos\n(Train + Validation + Golden pytest)"]
-    Eval --> Gate{"Validation Score\nImproved?"}
-    Gate -->|"Yes (or tie w/ fewer iters)"| Accept["Accept as best_prompts\nSave best_prompts.json"]
-    Gate -->|"No / Overfit"| Reject
-    Accept --> Loop
-    Reject --> Loop
-    Loop -->|"Done + --apply-best"| Persist["Write Winning Prompts\nto agent_fleet/prompts/*.py"]
-```
-
-*(See [SEQUENCE.md](SEQUENCE.md#3-train--validation-hill-climbing-sequence-agent_fleetevalshill_climbpy) for the full step-by-step hill-climbing sequence diagram.)*
-
-```bash
-# Run up to 5 rounds with train/val gating and write winning prompts back into agent_fleet/prompts/*.py
-.venv/bin/python eval_cli.py climb --rounds 5 --patience 2 --target-score 0.99 --apply-best
-```
-
-Artifacts for every round (`round_00.json`, `round_01.json`, ..., `best_prompts.json`, `summary.json`) are saved under `eval_runs/<run_id>/`.
-
-### Inspect Live Captured Traces (Online -> Offline Flywheel)
-
-Every live `python fleet.py` run automatically logs a structured trace JSON file to `eval_runs/traces/` via `TraceCapturePlugin` (disable with `--no-trace` or `FLEET_CAPTURE_TRACES=0`). Review recent failures to turn real-world bugs into new eval cases:
-
-```bash
-.venv/bin/python eval_cli.py traces --failed-only
-```
-
----
-
-## Running Tests
-
-Run the unit and Git-worktree integration test suite:
-
-```bash
-.venv/bin/pytest -v
-```
+| `agentFleet.models.planner` | `""` (Auto) | `vscode.lm` model ID for the High-Capability Planner. |
+| `agentFleet.models.evaluator` | `""` (Auto) | `vscode.lm` model ID for the High-Capability Evaluator. |
+| `agentFleet.models.worker` | `""` (Auto) | `vscode.lm` model ID for Parallel Workers. |
+| `agentFleet.maxWorkers` | `4` | Upper bound (`1..8`) on parallel workers the Planner may allocate for a task. |
+| `agentFleet.maxIterations` | `3` | Maximum automated refinement rounds per execution run (`1..10`). |
+| `agentFleet.evaluator.reviewOnPass` | `true` | Run High-Capability Evaluator diff review even when tests pass. |
+| `agentFleet.testCommand` | `""` (Auto) | Override project verification command; leave blank for project-based detection. |
+| `agentFleet.testTimeoutSeconds` | `60` | Timeout in seconds for worker and Merge Gate test commands. |
+| `agentFleet.autoMerge` | `false` | Automatically merge Evaluator-approved changes when working tree is clean. |

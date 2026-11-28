@@ -1,16 +1,31 @@
 import * as crypto from 'node:crypto';
-import { detectBaseBranch, detectTestCommand } from '../git/gitRunner';
+import { detectBaseBranch, detectProjectTestProfile } from '../git/gitRunner';
 import { executeMergeGate } from '../git/mergeGate';
-import type { RunWorktreeContext, WorktreeManager } from '../git/worktreeManager';
+import {
+  toPersistedWorktreeInfo,
+  type RunWorktreeContext,
+  type WorktreeManager,
+} from '../git/worktreeManager';
+import { parsePlanFromMarkdown } from '../sessions/markdownArtifacts';
+import {
+  deriveSessionTitle,
+  InMemoryMetadataStore,
+  SessionStore,
+} from '../sessions/sessionStore';
 import {
   createInitialRunState,
   type ActivityLogEntry,
+  type EvalReportRecord,
   type ExecutionPlan,
   type FleetRunState,
+  type FleetSession,
+  type FleetSessionSummary,
   type FleetSettings,
   type LmClient,
   type ModelRole,
   type ModelTier,
+  type PersistedWorktreeInfo,
+  type SessionChangesStatus,
 } from '../types';
 import { runEvaluatorAgent } from './evaluatorAgent';
 import { runPlannerAgent } from './plannerAgent';
@@ -22,33 +37,122 @@ export interface FleetRunOptions {
   prompt: string;
   workspaceRoot: string;
   settings: FleetSettings;
+  sessionId?: string;
   contextSnippets?: string[];
   planOnly?: boolean;
   signal?: AbortSignal;
 }
 
+export interface ReplanSessionOptions {
+  sessionId?: string;
+  workspaceRoot: string;
+  settings: FleetSettings;
+  promptOverride?: string;
+  additionalGuidance?: string;
+  contextSnippets?: string[];
+  autoExecute?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface ExecutePlanOptions {
+  sessionId?: string;
+  workspaceRoot: string;
+  settings: FleetSettings;
+  signal?: AbortSignal;
+}
+
+export interface RefineSessionOptions {
+  sessionId?: string;
+  workspaceRoot: string;
+  settings: FleetSettings;
+  userFeedback?: string;
+  maxRounds?: number;
+  signal?: AbortSignal;
+}
+
 /**
- * Coordinates the full tiered pipeline:
- * High-tier Planner -> Low-tier Parallel Workers -> Deterministic Merge/Test Gate -> High-tier Evaluator.
+ * Coordinates the multi-session tiered pipeline:
+ * High-tier Planner -> Low-tier Parallel Workers -> Deterministic Merge/Test Gate -> High-tier Evaluator,
+ * persisting sessions, `plan.md`, `eval-report.md`, and isolated per-session staging worktrees.
  */
 export class FleetOrchestrator {
-  private state: FleetRunState = createInitialRunState();
-  private activeWorktreeCtx: RunWorktreeContext | null = null;
-  private activeAbortController: AbortController | null = null;
+  private readonly sessionStore: SessionStore;
+  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeRunWorktrees = new Map<string, RunWorktreeContext>();
   private readonly listeners = new Set<FleetStateListener>();
 
   constructor(
     private readonly lmClient: LmClient,
     private readonly worktreeManager: WorktreeManager,
-    private readonly externalLog?: (source: string, message: string, err?: unknown) => void
-  ) {}
-
-  getState(): FleetRunState {
-    return this.state;
+    private readonly externalLog?: (source: string, message: string, err?: unknown) => void,
+    sessionStore?: SessionStore
+  ) {
+    this.sessionStore =
+      sessionStore ??
+      new SessionStore(new InMemoryMetadataStore(), worktreeManager.getStorageRootDir());
   }
 
-  getActiveWorktreeContext(): RunWorktreeContext | null {
-    return this.activeWorktreeCtx;
+  async initializeSessions(workspaceRoot?: string): Promise<void> {
+    await this.sessionStore.initialize(workspaceRoot);
+    this.emit();
+  }
+
+  getSessionStore(): SessionStore {
+    return this.sessionStore;
+  }
+
+  listSessions(): FleetSession[] {
+    return this.sessionStore.listSessions();
+  }
+
+  listSessionSummaries(): FleetSessionSummary[] {
+    return this.sessionStore.listSummaries();
+  }
+
+  getActiveSession(): FleetSession | null {
+    return this.sessionStore.getActiveSession();
+  }
+
+  getSession(sessionId?: string): FleetSession | null {
+    if (sessionId) {
+      return this.sessionStore.getSession(sessionId);
+    }
+    return this.sessionStore.getActiveSession();
+  }
+
+  getState(): FleetRunState {
+    const active = this.sessionStore.getActiveSession();
+    return active ? active.runState : createInitialRunState();
+  }
+
+  getActiveWorktreeContext(sessionId?: string): RunWorktreeContext | null {
+    const targetId = sessionId ?? this.sessionStore.getActiveSessionId();
+    if (!targetId) {
+      return null;
+    }
+    const inFlight = this.activeRunWorktrees.get(targetId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const session = this.sessionStore.getSession(targetId);
+    if (!session?.worktree) {
+      return null;
+    }
+    return {
+      ...session.worktree,
+      iterationBaseCommit: session.worktree.baseCommit,
+      workers: [],
+    };
+  }
+
+  getSessionWorktreeInfo(sessionId?: string): PersistedWorktreeInfo | null {
+    const session = this.getSession(sessionId);
+    return session?.worktree ?? null;
+  }
+
+  isSessionRunning(sessionId?: string): boolean {
+    const targetId = sessionId ?? this.sessionStore.getActiveSessionId();
+    return Boolean(targetId && this.activeAbortControllers.has(targetId));
   }
 
   onDidChangeState(listener: FleetStateListener): () => void {
@@ -56,32 +160,107 @@ export class FleetOrchestrator {
     return () => this.listeners.delete(listener);
   }
 
-  cancel(): void {
-    this.activeAbortController?.abort();
+  cancel(sessionId?: string): void {
+    if (sessionId) {
+      this.activeAbortControllers.get(sessionId)?.abort();
+      return;
+    }
+    const activeId = this.sessionStore.getActiveSessionId();
+    if (activeId && this.activeAbortControllers.has(activeId)) {
+      this.activeAbortControllers.get(activeId)?.abort();
+      return;
+    }
+    for (const ctrl of this.activeAbortControllers.values()) {
+      ctrl.abort();
+    }
+  }
+
+  async createSession(options?: {
+    title?: string;
+    workspaceRoot?: string;
+    maxIterations?: number;
+    switchTo?: boolean;
+  }): Promise<FleetSession> {
+    const session = await this.sessionStore.createSession(options);
+    this.emit();
+    return session;
+  }
+
+  async switchSession(sessionId: string): Promise<FleetSession | null> {
+    const switched = await this.sessionStore.setActiveSession(sessionId);
+    this.emit();
+    return switched;
+  }
+
+  async renameSession(sessionId: string, newTitle: string): Promise<void> {
+    const trimmed = newTitle.trim();
+    if (!trimmed) {
+      return;
+    }
+    const session = this.sessionStore.getSession(sessionId);
+    if (!session) {
+      return;
+    }
+    session.title = trimmed;
+    await this.sessionStore.saveSession(session);
+    this.emit();
+  }
+
+  async deleteSession(sessionId: string, defaultWorkspaceRoot = ''): Promise<void> {
+    this.activeAbortControllers.get(sessionId)?.abort();
+    const session = this.sessionStore.getSession(sessionId);
+    if (session?.worktree) {
+      await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+    }
+    const inFlight = this.activeRunWorktrees.get(sessionId);
+    if (inFlight) {
+      await this.worktreeManager.cleanupAll(inFlight).catch(() => undefined);
+      this.activeRunWorktrees.delete(sessionId);
+    }
+    await this.sessionStore.deleteSession(sessionId);
+    if (this.sessionStore.listSessions().length === 0 && defaultWorkspaceRoot) {
+      await this.sessionStore.createSession({
+        workspaceRoot: defaultWorkspaceRoot,
+        title: 'Session 1',
+        switchTo: true,
+      });
+    }
+    this.emit();
   }
 
   private emit(): void {
-    const snapshot: FleetRunState = structuredClone(this.state);
+    const snapshot = structuredClone(this.getState());
     for (const listener of this.listeners) {
       listener(snapshot);
     }
   }
 
-  private appendLog(author: string, tier: ModelTier | 'deterministic', message: string): void {
+  private async appendSessionLog(
+    session: FleetSession,
+    author: string,
+    tier: ModelTier | 'deterministic',
+    message: string
+  ): Promise<void> {
     const entry: ActivityLogEntry = {
       timestamp: new Date().toISOString(),
       author,
       tier,
       message,
     };
-    this.state.logs = [...this.state.logs.slice(-199), entry];
-    this.externalLog?.(`${author}/${tier}`, message);
+    session.runState.logs = [...session.runState.logs.slice(-199), entry];
+    this.externalLog?.(`${author}/${tier}`, `[${session.title}] ${message}`);
+    await this.sessionStore.saveSession(session);
     this.emit();
   }
 
-  private recordTokens(role: ModelRole, inputTokens: number, outputTokens: number): void {
+  private recordSessionTokens(
+    session: FleetSession,
+    role: ModelRole,
+    inputTokens: number,
+    outputTokens: number
+  ): void {
     const total = Math.max(0, inputTokens) + Math.max(0, outputTokens);
-    const t = this.state.telemetry;
+    const t = session.runState.telemetry;
     if (role === 'worker') {
       t.lowTierTokens += total;
       t.workerTokens += total;
@@ -99,63 +278,236 @@ export class FleetOrchestrator {
     t.offloadPercent = grandTotal > 0 ? Math.round((t.lowTierTokens / grandTotal) * 100) : 0;
   }
 
+  /**
+   * Discards all staged worktree changes for the specified (or active) session.
+   */
+  async discardSessionChanges(sessionId?: string): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return;
+    }
+    const inFlight = this.activeRunWorktrees.get(session.sessionId);
+    if (inFlight) {
+      await this.worktreeManager.cleanupAll(inFlight).catch(() => undefined);
+      this.activeRunWorktrees.delete(session.sessionId);
+    } else if (session.worktree) {
+      await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+    }
+
+    session.worktree = null;
+    session.changesStatus = 'discarded';
+    session.runState.stagingBranch = null;
+    session.runState.changedFiles = [];
+    if (session.runState.phase === 'awaiting_review') {
+      session.runState.phase = 'idle';
+    }
+    await this.appendSessionLog(
+      session,
+      'Fleet',
+      'deterministic',
+      'Discarded session staging branch and cleaned up worktree.'
+    );
+  }
+
+  /**
+   * Backwards-compatible alias for discarding the active session's staging branch.
+   */
   async discardActiveStaging(): Promise<void> {
-    if (this.activeWorktreeCtx) {
-      await this.worktreeManager.cleanupAll(this.activeWorktreeCtx);
-      this.activeWorktreeCtx = null;
-    }
-    this.state.stagingBranch = null;
-    this.state.changedFiles = [];
-    if (this.state.phase === 'awaiting_review') {
-      this.state.phase = 'idle';
-    }
-    this.appendLog('Fleet', 'deterministic', 'Discarded staging branch and cleaned up worktrees.');
+    await this.discardSessionChanges();
   }
 
-  async markCompleted(message: string): Promise<void> {
-    if (this.activeWorktreeCtx) {
-      await this.worktreeManager.cleanupAll(this.activeWorktreeCtx);
-      this.activeWorktreeCtx = null;
+  /**
+   * Discards changes to a single file inside the session's staging worktree while keeping all other changed files.
+   */
+  async discardSessionFile(relPath: string, sessionId?: string): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (!session?.worktree) {
+      throw new Error('No active staging worktree found for this session.');
     }
-    this.state.phase = 'completed';
-    this.state.stagingBranch = null;
-    this.appendLog('Fleet', 'deterministic', message);
+
+    const remaining = await this.worktreeManager.discardFileInStaging(session.worktree, relPath);
+    session.runState.changedFiles = remaining;
+
+    if (remaining.length === 0) {
+      await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+      session.worktree = null;
+      session.changesStatus = 'discarded';
+      session.runState.stagingBranch = null;
+      if (session.runState.phase === 'awaiting_review') {
+        session.runState.phase = 'idle';
+      }
+      await this.appendSessionLog(
+        session,
+        'Fleet',
+        'deterministic',
+        `Discarded \`${relPath}\`. No staged changes remain; cleaned up staging worktree.`
+      );
+      return;
+    }
+
+    await this.appendSessionLog(
+      session,
+      'Fleet',
+      'deterministic',
+      `Discarded changes to \`${relPath}\` (${remaining.length} file(s) remaining in session worktree).`
+    );
   }
 
+  async markCompleted(
+    message: string,
+    sessionId?: string,
+    finalChangesStatus: SessionChangesStatus = 'merged'
+  ): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return;
+    }
+    const inFlight = this.activeRunWorktrees.get(session.sessionId);
+    if (inFlight) {
+      await this.worktreeManager.cleanupAll(inFlight).catch(() => undefined);
+      this.activeRunWorktrees.delete(session.sessionId);
+    } else if (session.worktree) {
+      await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+    }
+
+    session.worktree = null;
+    session.changesStatus = finalChangesStatus;
+    session.runState.phase = 'completed';
+    session.runState.stagingBranch = null;
+    await this.appendSessionLog(session, 'Fleet', 'deterministic', message);
+  }
+
+  /**
+   * Manually updates and validates a session's `ExecutionPlan` from edited `plan.md` Markdown (or JSON).
+   */
+  async updateSessionPlanFromMarkdown(options: {
+    sessionId?: string;
+    planMarkdown: string;
+    maxWorkers?: number;
+  }): Promise<ExecutionPlan> {
+    const session = this.getSession(options.sessionId);
+    if (!session) {
+      throw new Error('Session not found.');
+    }
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error('Cannot modify the plan while the session pipeline is actively running.');
+    }
+
+    const fallbackTestCmd = session.runState.plan?.testCommand ?? '';
+    const parsedPlan = parsePlanFromMarkdown(
+      options.planMarkdown,
+      fallbackTestCmd,
+      options.maxWorkers ?? 8
+    );
+
+    const updated = await this.sessionStore.writePlanArtifact(
+      session,
+      parsedPlan,
+      options.planMarkdown.endsWith('\n') ? options.planMarkdown : `${options.planMarkdown}\n`
+    );
+
+    if (
+      updated.runState.phase === 'idle' ||
+      updated.runState.phase === 'error' ||
+      updated.runState.phase === 'cancelled'
+    ) {
+      updated.runState.phase = 'plan_ready';
+    }
+
+    await this.appendSessionLog(
+      updated,
+      'Planner',
+      'deterministic',
+      `Updated plan.md manually (${parsedPlan.subtasks.length} subtask(s): ${parsedPlan.subtasks.map((s) => s.id).join(', ')}).`
+    );
+    return parsedPlan;
+  }
+
+  private async resolveTargetSession(
+    sessionId: string | undefined,
+    workspaceRoot: string,
+    maxIterations: number,
+    promptForTitle?: string
+  ): Promise<FleetSession> {
+    let session = sessionId
+      ? this.sessionStore.getSession(sessionId)
+      : this.sessionStore.getActiveSession();
+
+    if (!session) {
+      session = await this.sessionStore.createSession({
+        title: promptForTitle ? deriveSessionTitle(promptForTitle) : undefined,
+        workspaceRoot,
+        maxIterations,
+        switchTo: true,
+      });
+    } else {
+      if (!session.workspaceRoot && workspaceRoot) {
+        session.workspaceRoot = workspaceRoot;
+      }
+      if (
+        promptForTitle &&
+        (/^Session \d+$/i.test(session.title) || session.title === 'New Session')
+      ) {
+        session.title = deriveSessionTitle(promptForTitle, session.title);
+      }
+    }
+    return session;
+  }
+
+  /**
+   * Runs a full (or plan-only) pipeline inside the target or active session.
+   */
   async run(options: FleetRunOptions): Promise<FleetRunState> {
-    // Clean up any previous staging worktrees before starting a new run
-    if (this.activeWorktreeCtx) {
-      await this.worktreeManager.cleanupAll(this.activeWorktreeCtx).catch(() => undefined);
-      this.activeWorktreeCtx = null;
+    let session = await this.resolveTargetSession(
+      options.sessionId,
+      options.workspaceRoot,
+      options.settings.maxIterations,
+      options.prompt
+    );
+
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error(`Session "${session.title}" is already running.`);
+    }
+
+    // Clean up any prior staging worktree belonging ONLY to this session (other sessions remain untouched)
+    if (session.worktree) {
+      await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+      session.worktree = null;
     }
 
     const abortController = new AbortController();
-    this.activeAbortController = abortController;
+    this.activeAbortControllers.set(session.sessionId, abortController);
     const onExternalAbort = () => abortController.abort();
     options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const runId = crypto.randomBytes(4).toString('hex');
-    this.state = createInitialRunState(options.settings.maxIterations);
-    this.state.runId = runId;
-    this.state.prompt = options.prompt;
-    this.state.phase = 'planning';
+    const preservedLogs = session.runState.logs;
+    const preservedTelemetry = session.runState.telemetry;
+    session.runState = createInitialRunState(options.settings.maxIterations);
+    session.runState.logs = preservedLogs;
+    session.runState.telemetry = preservedTelemetry;
+    session.runState.runId = runId;
+    session.runState.prompt = options.prompt;
+    session.runState.phase = 'planning';
+    session.changesStatus = 'none';
+    await this.sessionStore.saveSession(session);
     this.emit();
 
     try {
       if (!options.planOnly) {
-        // Fail fast before spending high-tier Planner tokens if workspace is not a valid Git repo with commits
-        this.state.baseBranch = await detectBaseBranch(options.workspaceRoot);
+        session.runState.baseBranch = await detectBaseBranch(options.workspaceRoot);
       }
 
-      const detectedTestCmd = await detectTestCommand(
+      const testProfile = await detectProjectTestProfile(
         options.workspaceRoot,
         options.settings.testCommand
       );
 
-      this.appendLog(
+      await this.appendSessionLog(
+        session,
         'Planner',
         'high',
-        `Inspecting workspace and decomposing task (max ${options.settings.maxWorkers} workers)...`
+        `Inspecting workspace and allocating task-specific workers (up to ${options.settings.maxWorkers})...`
       );
 
       const plannerResult = await runPlannerAgent({
@@ -164,255 +516,685 @@ export class FleetOrchestrator {
         userPrompt: options.prompt,
         contextSnippets: options.contextSnippets,
         maxWorkers: options.settings.maxWorkers,
-        detectedTestCommand: detectedTestCmd,
+        detectedTestCommand: testProfile.defaultCommand,
+        detectedRunners: testProfile.detectedRunners,
         modelId: options.settings.plannerModelId || undefined,
         signal: abortController.signal,
         onToolCall: (toolName, input) => {
-          const argPreview = Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
-          this.appendLog('Planner', 'high', `Called tool \`${toolName}\`${argPreview}`);
+          const argPreview =
+            Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
+          void this.appendSessionLog(
+            session,
+            'Planner',
+            'high',
+            `Called tool \`${toolName}\`${argPreview}`
+          );
         },
         onLog: (msg) => {
-          this.appendLog('Planner', 'high', msg);
+          void this.appendSessionLog(session, 'Planner', 'high', msg);
         },
       });
 
-      this.recordTokens('planner', plannerResult.totalInputTokens, plannerResult.totalOutputTokens);
+      this.recordSessionTokens(
+        session,
+        'planner',
+        plannerResult.totalInputTokens,
+        plannerResult.totalOutputTokens
+      );
       const plan: ExecutionPlan = plannerResult.plan;
-      this.state.plan = plan;
-      this.appendLog(
+      session = await this.sessionStore.writePlanArtifact(session, plan);
+
+      await this.appendSessionLog(
+        session,
         'Planner',
         'high',
-        `Planned ${plan.subtasks.length} disjoint worker(s): ${plan.subtasks.map((s) => `${s.id} (${s.role})`).join(', ')}.`
+        `Saved plan.md with ${plan.subtasks.length} disjoint worker(s): ${plan.subtasks.map((s) => `${s.id} (${s.role})`).join(', ')}.`
       );
 
       if (options.planOnly) {
-        this.state.phase = 'completed';
+        session.runState.phase = 'plan_ready';
+        await this.sessionStore.saveSession(session);
         this.emit();
-        return this.getState();
+        return structuredClone(session.runState);
       }
 
-      // Create isolated worktrees for workers + dedicated staging worktree
-      const wtCtx = await this.worktreeManager.createRunWorktrees(
+      return await this.runExecutionLoop({
+        session,
+        plan,
+        workspaceRoot: options.workspaceRoot,
+        settings: options.settings,
+        abortController,
+        mode: 'fresh',
+      });
+    } catch (err) {
+      return await this.handleSessionRunError(session, abortController, err);
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbortControllers.get(session.sessionId) === abortController) {
+        this.activeAbortControllers.delete(session.sessionId);
+      }
+    }
+  }
+
+  /**
+   * Re-runs the High-Capability Planner on an existing session (supported after both passing and failing evaluations),
+   * incorporating prior plan/evaluation context and optional user guidance, then updates `plan.md`.
+   */
+  async replanSession(options: ReplanSessionOptions): Promise<FleetRunState> {
+    let session = await this.resolveTargetSession(
+      options.sessionId,
+      options.workspaceRoot,
+      options.settings.maxIterations,
+      options.promptOverride
+    );
+
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error(`Session "${session.title}" is already running.`);
+    }
+
+    const basePrompt = (options.promptOverride ?? session.runState.prompt).trim();
+    if (!basePrompt) {
+      throw new Error('Session has no task prompt to plan.');
+    }
+    session.runState.prompt = basePrompt;
+
+    const abortController = new AbortController();
+    this.activeAbortControllers.set(session.sessionId, abortController);
+    const onExternalAbort = () => abortController.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    session.runState.phase = 'planning';
+    session.runState.errorMessage = undefined;
+    await this.sessionStore.saveSession(session);
+    this.emit();
+
+    try {
+      const testProfile = await detectProjectTestProfile(
         options.workspaceRoot,
+        options.settings.testCommand
+      );
+
+      const replanContextParts: string[] = [basePrompt];
+      if (session.runState.plan) {
+        replanContextParts.push(
+          '',
+          '# Previous Execution Plan (For Revision)',
+          JSON.stringify(session.runState.plan, null, 2)
+        );
+      }
+      if (session.runState.lastVerdict) {
+        const v = session.runState.lastVerdict;
+        replanContextParts.push(
+          '',
+          `# Latest Evaluation Outcome (${v.approved ? 'PASSED' : 'FAILED'}, Score ${v.score.toFixed(2)})`,
+          `Summary: ${v.summary}`,
+          v.issues.length > 0 ? `Issues:\n${v.issues.map((i) => `- ${i}`).join('\n')}` : ''
+        );
+      }
+      if (options.additionalGuidance?.trim()) {
+        replanContextParts.push(
+          '',
+          '# User Re-Planning Instructions (HIGH PRIORITY)',
+          options.additionalGuidance.trim()
+        );
+      }
+
+      await this.appendSessionLog(
+        session,
+        'Planner',
+        'high',
+        `Re-running Planner${options.additionalGuidance?.trim() ? ' with user guidance' : ''}...`
+      );
+
+      const plannerResult = await runPlannerAgent({
+        lmClient: this.lmClient,
+        workspaceRoot: options.workspaceRoot,
+        userPrompt: replanContextParts.filter(Boolean).join('\n'),
+        contextSnippets: options.contextSnippets,
+        maxWorkers: options.settings.maxWorkers,
+        detectedTestCommand: testProfile.defaultCommand,
+        detectedRunners: testProfile.detectedRunners,
+        modelId: options.settings.plannerModelId || undefined,
+        signal: abortController.signal,
+        onToolCall: (toolName, input) => {
+          const argPreview =
+            Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
+          void this.appendSessionLog(
+            session,
+            'Planner',
+            'high',
+            `Called tool \`${toolName}\`${argPreview}`
+          );
+        },
+        onLog: (msg) => {
+          void this.appendSessionLog(session, 'Planner', 'high', msg);
+        },
+      });
+
+      this.recordSessionTokens(
+        session,
+        'planner',
+        plannerResult.totalInputTokens,
+        plannerResult.totalOutputTokens
+      );
+
+      session = await this.sessionStore.writePlanArtifact(session, plannerResult.plan);
+      await this.appendSessionLog(
+        session,
+        'Planner',
+        'high',
+        `Updated plan.md with ${plannerResult.plan.subtasks.length} disjoint worker(s).`
+      );
+
+      if (options.autoExecute) {
+        if (session.worktree) {
+          await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+          session.worktree = null;
+          session.changesStatus = 'none';
+          session.runState.stagingBranch = null;
+          session.runState.changedFiles = [];
+        }
+        return await this.runExecutionLoop({
+          session,
+          plan: plannerResult.plan,
+          workspaceRoot: options.workspaceRoot,
+          settings: options.settings,
+          abortController,
+          mode: 'fresh',
+        });
+      }
+
+      session.runState.phase = 'plan_ready';
+      await this.sessionStore.saveSession(session);
+      this.emit();
+      return structuredClone(session.runState);
+    } catch (err) {
+      return await this.handleSessionRunError(session, abortController, err);
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbortControllers.get(session.sessionId) === abortController) {
+        this.activeAbortControllers.delete(session.sessionId);
+      }
+    }
+  }
+
+  /**
+   * Executes the session's current `ExecutionPlan` (e.g. after `Plan Only`, `Re-run Planning`,
+   * or manual `plan.md` edits) without invoking the Planner LLM.
+   */
+  async executeSessionPlan(options: ExecutePlanOptions): Promise<FleetRunState> {
+    const session = this.getSession(options.sessionId);
+    if (!session) {
+      throw new Error('Session not found.');
+    }
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error(`Session "${session.title}" is already running.`);
+    }
+    const plan = session.runState.plan;
+    if (!plan || plan.subtasks.length === 0) {
+      throw new Error('Session does not have a valid ExecutionPlan to execute.');
+    }
+
+    const abortController = new AbortController();
+    this.activeAbortControllers.set(session.sessionId, abortController);
+    const onExternalAbort = () => abortController.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      if (session.worktree) {
+        await this.worktreeManager.cleanupStaging(session.worktree).catch(() => undefined);
+        session.worktree = null;
+        session.changesStatus = 'none';
+        session.runState.stagingBranch = null;
+        session.runState.changedFiles = [];
+      }
+
+      session.workspaceRoot = options.workspaceRoot;
+      session.runState.maxIterations = options.settings.maxIterations;
+      session.runState.errorMessage = undefined;
+
+      return await this.runExecutionLoop({
+        session,
+        plan,
+        workspaceRoot: options.workspaceRoot,
+        settings: options.settings,
+        abortController,
+        mode: 'fresh',
+      });
+    } catch (err) {
+      return await this.handleSessionRunError(session, abortController, err);
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbortControllers.get(session.sessionId) === abortController) {
+        this.activeAbortControllers.delete(session.sessionId);
+      }
+    }
+  }
+
+  /**
+   * Runs additional Worker -> Merge Gate -> Evaluator round(s) directly on top of the session's
+   * staged changes (available in BOTH passing `awaiting_review` and failing `halted` scenarios).
+   */
+  async refineSessionAfterEval(options: RefineSessionOptions): Promise<FleetRunState> {
+    const session = this.getSession(options.sessionId);
+    if (!session) {
+      throw new Error('Session not found.');
+    }
+    if (this.isSessionRunning(session.sessionId)) {
+      throw new Error(`Session "${session.title}" is already running.`);
+    }
+    const plan = session.runState.plan;
+    if (!plan || plan.subtasks.length === 0) {
+      throw new Error('Session has no ExecutionPlan to refine.');
+    }
+
+    const abortController = new AbortController();
+    this.activeAbortControllers.set(session.sessionId, abortController);
+    const onExternalAbort = () => abortController.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      session.workspaceRoot = options.workspaceRoot;
+      session.runState.errorMessage = undefined;
+      const mode = session.worktree ? 'refine' : 'fresh';
+
+      return await this.runExecutionLoop({
+        session,
+        plan,
+        workspaceRoot: options.workspaceRoot,
+        settings: options.settings,
+        abortController,
+        mode,
+        userFeedback: options.userFeedback,
+        maxRoundsOverride: options.maxRounds,
+      });
+    } catch (err) {
+      return await this.handleSessionRunError(session, abortController, err);
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbortControllers.get(session.sessionId) === abortController) {
+        this.activeAbortControllers.delete(session.sessionId);
+      }
+    }
+  }
+
+  private async runExecutionLoop(params: {
+    session: FleetSession;
+    plan: ExecutionPlan;
+    workspaceRoot: string;
+    settings: FleetSettings;
+    abortController: AbortController;
+    mode: 'fresh' | 'refine';
+    userFeedback?: string;
+    maxRoundsOverride?: number;
+  }): Promise<FleetRunState> {
+    let { session } = params;
+    const { plan, workspaceRoot, settings, abortController, mode, userFeedback } = params;
+    const maxRounds = params.maxRoundsOverride ?? settings.maxIterations;
+
+    const runId = crypto.randomBytes(4).toString('hex');
+    session.runCount += 1;
+    const currentRunNumber = session.runCount;
+    session.runState.runId = runId;
+    session.runState.maxIterations = maxRounds;
+
+    let wtCtx: RunWorktreeContext;
+    if (mode === 'refine' && session.worktree) {
+      wtCtx = await this.worktreeManager.createRefinementWorktrees(
+        session.worktree,
         runId,
         plan.subtasks.map((s) => s.id)
       );
-      this.activeWorktreeCtx = wtCtx;
-      this.state.baseBranch = wtCtx.baseBranch;
-      this.state.stagingBranch = wtCtx.stagingBranch;
-
-      this.state.workers = plan.subtasks.map((subtask, idx) => ({
-        workerId: subtask.id,
-        role: subtask.role,
-        branch: wtCtx.workers[idx].branch,
-        worktreePath: wtCtx.workers[idx].worktreePath,
-        ownedPaths: subtask.ownedPaths,
-        status: 'idle',
-        summary: '',
-        toolCalls: 0,
-      }));
-      this.emit();
-
-      let feedbackByWorker: Record<string, string> = {};
-      const testTimeoutMs = options.settings.testTimeoutSeconds * 1000;
-
-      for (let iteration = 1; iteration <= options.settings.maxIterations; iteration++) {
-        if (abortController.signal.aborted) {
-          throw new Error('Cancelled by user.');
-        }
-
-        this.state.iteration = iteration;
-        this.state.phase = 'workers_running';
-        this.emit();
-
-        // On iteration 1 run all workers; on subsequent iterations run workers with feedback (or all if feedback map is empty)
-        const hasTargetedFeedback =
-          iteration > 1 && Object.keys(feedbackByWorker).length > 0;
-
-        this.appendLog(
-          'Fleet',
-          'low',
-          `Iteration ${iteration}/${options.settings.maxIterations}: launching parallel worker(s)...`
-        );
-
-        const workerPromises = plan.subtasks.map(async (subtask, idx) => {
-          const wt = wtCtx.workers[idx];
-          if (hasTargetedFeedback && !feedbackByWorker[subtask.id]) {
-            return;
-          }
-
-          this.state.workers[idx] = {
-            ...this.state.workers[idx],
-            status: 'running',
-            lastTool: undefined,
-            error: undefined,
-          };
-          this.emit();
-
-          const res = await runWorkerAgent({
-            lmClient: this.lmClient,
-            plan,
-            subtask,
-            branch: wt.branch,
-            worktreePath: wt.worktreePath,
-            iteration,
-            evaluatorFeedback: feedbackByWorker[subtask.id],
-            testTimeoutMs,
-            modelId: options.settings.workerModelId || undefined,
-            signal: abortController.signal,
-            onToolCall: (workerId, toolName) => {
-              const target = this.state.workers.find((w) => w.workerId === workerId);
-              if (target) {
-                target.toolCalls += 1;
-                target.lastTool = toolName;
-                this.emit();
-              }
-            },
-          });
-
-          if (res.response) {
-            this.recordTokens('worker', res.response.inputTokens, res.response.outputTokens);
-          }
-
-          this.state.workers[idx] = res.report;
-          this.appendLog(
-            subtask.id,
-            'low',
-            res.report.status === 'failed'
-              ? `Failed: ${res.report.error}`
-              : `Finished (${res.report.status}, ${res.report.toolCalls} tool calls).`
-          );
-        });
-
-        await Promise.all(workerPromises);
-
-        // Deterministic Merge & Test Gate (0 LLM tokens)
-        this.state.phase = 'merge_gate';
-        this.appendLog(
-          'MergeGate',
-          'deterministic',
-          `Merging worker branches into ${wtCtx.stagingBranch} and running \`${plan.testCommand}\`...`
-        );
-
-        const gateResult = await executeMergeGate({
-          ctx: wtCtx,
-          worktreeManager: this.worktreeManager,
-          iteration,
-          testCommand: plan.testCommand,
-          testTimeoutMs,
-        });
-
-        this.state.lastGateResult = gateResult;
-        this.state.changedFiles = gateResult.changedFiles;
-        this.appendLog('MergeGate', 'deterministic', gateResult.summary);
-
-        // Fast-path if tests passed and user opted out of pass-review
-        if (gateResult.succeeded && !options.settings.reviewOnPass) {
-          this.state.lastVerdict = {
-            approved: true,
-            score: 1.0,
-            summary: 'Approved (tests passed; Evaluator pass-review disabled in settings).',
-            issues: [],
-            feedbackByWorker: {},
-          };
-          this.state.roundHistory.push({
-            iteration,
-            gateSucceeded: true,
-            gateSummary: gateResult.summary,
-            evalApproved: true,
-            evalScore: 1.0,
-            evalSummary: this.state.lastVerdict.summary,
-          });
-          await this.worktreeManager.cleanupWorkers(wtCtx);
-          this.state.phase = 'awaiting_review';
-          this.appendLog('Fleet', 'deterministic', 'Staged changes ready for diff review.');
-          return this.getState();
-        }
-
-        // High-Capability Evaluator (Always-on: diagnoses failures OR reviews passing diff)
-        this.state.phase = 'evaluating';
-        this.appendLog(
-          'Evaluator',
-          'high',
-          gateResult.succeeded
-            ? 'Reviewing staged diff & test quality against acceptance criteria...'
-            : 'Diagnosing merge/test failure and preparing targeted worker feedback...'
-        );
-
-        const evalResult = await runEvaluatorAgent({
-          lmClient: this.lmClient,
-          userPrompt: options.prompt,
-          plan,
-          workers: this.state.workers,
-          gateResult,
-          roundHistory: this.state.roundHistory,
-          modelId: options.settings.evaluatorModelId || undefined,
-          signal: abortController.signal,
-        });
-
-        this.recordTokens(
-          'evaluator',
-          evalResult.response.inputTokens,
-          evalResult.response.outputTokens
-        );
-        this.state.lastVerdict = evalResult.verdict;
-        this.state.roundHistory.push({
-          iteration,
-          gateSucceeded: gateResult.succeeded,
-          gateSummary: gateResult.summary,
-          evalApproved: evalResult.verdict.approved,
-          evalScore: evalResult.verdict.score,
-          evalSummary: evalResult.verdict.summary,
-        });
-
-        this.appendLog(
-          'Evaluator',
-          'high',
-          `${evalResult.verdict.approved ? 'APPROVED' : 'CHANGES REQUESTED'} (score ${evalResult.verdict.score.toFixed(2)}): ${evalResult.verdict.summary}`
-        );
-
-        if (evalResult.verdict.approved) {
-          await this.worktreeManager.cleanupWorkers(wtCtx);
-          this.state.phase = 'awaiting_review';
-          this.emit();
-          return this.getState();
-        }
-
-        feedbackByWorker = evalResult.verdict.feedbackByWorker;
-      }
-
-      // Max iterations exhausted without approval
-      await this.worktreeManager.cleanupAll(wtCtx);
-      this.activeWorktreeCtx = null;
-      this.state.stagingBranch = null;
-      this.state.phase = 'halted';
-      this.appendLog(
+      await this.appendSessionLog(
+        session,
         'Fleet',
         'deterministic',
-        `Halted after ${options.settings.maxIterations} iteration(s) without Evaluator approval. Your workspace was left untouched.`
+        `Starting post-evaluation refinement (Run #${currentRunNumber}) on top of staged branch \`${wtCtx.stagingBranch}\`...`
       );
-      return this.getState();
-    } catch (err) {
-      if (this.activeWorktreeCtx) {
-        await this.worktreeManager.cleanupAll(this.activeWorktreeCtx).catch(() => undefined);
-        this.activeWorktreeCtx = null;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      if (abortController.signal.aborted) {
-        this.state.phase = 'cancelled';
-        this.appendLog('Fleet', 'deterministic', 'Run cancelled by user. Worktrees cleaned up.');
-      } else {
-        this.state.phase = 'error';
-        this.state.errorMessage = msg;
-        this.externalLog?.('Fleet', `Run failed: ${msg}`, err);
-        this.appendLog('Fleet', 'deterministic', `Error: ${msg}`);
-      }
-      return this.getState();
-    } finally {
-      options.signal?.removeEventListener('abort', onExternalAbort);
-      if (this.activeAbortController === abortController) {
-        this.activeAbortController = null;
+    } else {
+      wtCtx = await this.worktreeManager.createRunWorktrees(
+        workspaceRoot,
+        runId,
+        plan.subtasks.map((s) => s.id)
+      );
+    }
+
+    this.activeRunWorktrees.set(session.sessionId, wtCtx);
+    session.runState.baseBranch = wtCtx.baseBranch;
+    session.runState.stagingBranch = wtCtx.stagingBranch;
+
+    session.runState.workers = plan.subtasks.map((subtask, idx) => ({
+      workerId: subtask.id,
+      role: subtask.role,
+      branch: wtCtx.workers[idx].branch,
+      worktreePath: wtCtx.workers[idx].worktreePath,
+      ownedPaths: subtask.ownedPaths,
+      status: 'idle',
+      summary: '',
+      toolCalls: 0,
+    }));
+    await this.sessionStore.saveSession(session);
+    this.emit();
+
+    let feedbackByWorker: Record<string, string> = {};
+    if (mode === 'refine') {
+      const priorFeedback = session.runState.lastVerdict?.feedbackByWorker ?? {};
+      for (const st of plan.subtasks) {
+        const parts: string[] = [];
+        if (priorFeedback[st.id]) {
+          parts.push(priorFeedback[st.id]);
+        }
+        if (userFeedback?.trim()) {
+          parts.push(`User Reviewer Instructions:\n${userFeedback.trim()}`);
+        }
+        if (parts.length > 0) {
+          feedbackByWorker[st.id] = parts.join('\n\n');
+        }
       }
     }
+
+    const testTimeoutMs = settings.testTimeoutSeconds * 1000;
+
+    for (let iteration = 1; iteration <= maxRounds; iteration++) {
+      if (abortController.signal.aborted) {
+        throw new Error('Cancelled by user.');
+      }
+
+      session.runState.iteration = iteration;
+      session.runState.phase = 'workers_running';
+      await this.sessionStore.saveSession(session);
+      this.emit();
+
+      const hasTargetedFeedback =
+        (iteration > 1 || mode === 'refine') && Object.keys(feedbackByWorker).length > 0;
+      const assignedSubtasks = hasTargetedFeedback
+        ? plan.subtasks.filter((st) => Boolean(feedbackByWorker[st.id]))
+        : plan.subtasks;
+
+      await this.appendSessionLog(
+        session,
+        'Fleet',
+        'low',
+        `Run #${currentRunNumber} · Iteration ${iteration}/${maxRounds}: dispatching ${assignedSubtasks.length}/${plan.subtasks.length} assigned worker(s) (${assignedSubtasks.map((s) => `${s.id} [${s.role}]`).join(', ')})...`
+      );
+
+      const effectiveWorkerIter = mode === 'refine' && iteration === 1 ? 2 : iteration;
+
+      const workerPromises = plan.subtasks.map(async (subtask, idx) => {
+        const wt = wtCtx.workers[idx];
+        if (hasTargetedFeedback && !feedbackByWorker[subtask.id]) {
+          return;
+        }
+
+        session.runState.workers[idx] = {
+          ...session.runState.workers[idx],
+          status: 'running',
+          lastTool: undefined,
+          error: undefined,
+        };
+        this.emit();
+
+        const res = await runWorkerAgent({
+          lmClient: this.lmClient,
+          plan,
+          subtask,
+          branch: wt.branch,
+          worktreePath: wt.worktreePath,
+          iteration: effectiveWorkerIter,
+          evaluatorFeedback: feedbackByWorker[subtask.id],
+          testTimeoutMs,
+          modelId: settings.workerModelId || undefined,
+          signal: abortController.signal,
+          onToolCall: (workerId, toolName) => {
+            const target = session.runState.workers.find((w) => w.workerId === workerId);
+            if (target) {
+              target.toolCalls += 1;
+              target.lastTool = toolName;
+              this.emit();
+            }
+          },
+        });
+
+        if (res.response) {
+          this.recordSessionTokens(
+            session,
+            'worker',
+            res.response.inputTokens,
+            res.response.outputTokens
+          );
+        }
+
+        session.runState.workers[idx] = res.report;
+        await this.appendSessionLog(
+          session,
+          subtask.id,
+          'low',
+          res.report.status === 'failed'
+            ? `Failed: ${res.report.error}`
+            : `Finished (${res.report.status}, ${res.report.toolCalls} tool calls).`
+        );
+      });
+
+      await Promise.all(workerPromises);
+
+      // Deterministic Merge & Test Gate (0 LLM tokens)
+      session.runState.phase = 'merge_gate';
+      await this.appendSessionLog(
+        session,
+        'MergeGate',
+        'deterministic',
+        plan.testCommand.trim()
+          ? `Merging worker branches into ${wtCtx.stagingBranch} and running \`${plan.testCommand}\`...`
+          : `Merging worker branches into ${wtCtx.stagingBranch} (no test command configured)...`
+      );
+
+      const gateResult = await executeMergeGate({
+        ctx: wtCtx,
+        worktreeManager: this.worktreeManager,
+        iteration,
+        testCommand: plan.testCommand,
+        testTimeoutMs,
+      });
+
+      session.runState.lastGateResult = gateResult;
+      session.runState.changedFiles = gateResult.changedFiles;
+      await this.appendSessionLog(session, 'MergeGate', 'deterministic', gateResult.summary);
+
+      // Fast-path if tests passed and user opted out of pass-review
+      if (gateResult.succeeded && !settings.reviewOnPass) {
+        const fastVerdict = {
+          approved: true,
+          score: 1.0,
+          summary: 'Approved (tests passed; Evaluator pass-review disabled in settings).',
+          issues: [],
+          feedbackByWorker: {},
+        };
+        session.runState.lastVerdict = fastVerdict;
+        session.runState.roundHistory.push({
+          iteration,
+          gateSucceeded: true,
+          gateSummary: gateResult.summary,
+          evalApproved: true,
+          evalScore: 1.0,
+          evalSummary: fastVerdict.summary,
+        });
+
+        const reportRecord: EvalReportRecord = {
+          id: crypto.randomBytes(4).toString('hex'),
+          runNumber: currentRunNumber,
+          iteration,
+          timestamp: new Date().toISOString(),
+          gateSucceeded: true,
+          gateSummary: gateResult.summary,
+          failureLog: '',
+          verdict: fastVerdict,
+          changedFiles: gateResult.changedFiles,
+          evaluatorModelId: 'deterministic-gate-only',
+          inputTokens: 0,
+          outputTokens: 0,
+        };
+        session = await this.sessionStore.appendEvalArtifact(session, reportRecord);
+
+        await this.worktreeManager.cleanupWorkers(wtCtx);
+        this.activeRunWorktrees.delete(session.sessionId);
+        session.worktree = toPersistedWorktreeInfo(wtCtx);
+        session.changesStatus = gateResult.changedFiles.length > 0 ? 'staged' : 'none';
+        session.runState.phase = 'awaiting_review';
+        await this.appendSessionLog(
+          session,
+          'Fleet',
+          'deterministic',
+          'Staged changes and eval-report.md ready for review.'
+        );
+        return structuredClone(session.runState);
+      }
+
+      // High-Capability Evaluator (Always-on: diagnoses failures OR reviews passing diff)
+      session.runState.phase = 'evaluating';
+      await this.appendSessionLog(
+        session,
+        'Evaluator',
+        'high',
+        gateResult.succeeded
+          ? 'Reviewing staged diff & test quality against acceptance criteria...'
+          : 'Diagnosing merge/test failure and preparing targeted worker feedback...'
+      );
+
+      const evalPrompt = userFeedback?.trim()
+        ? `${session.runState.prompt}\n\nAdditional User Requirements:\n${userFeedback.trim()}`
+        : session.runState.prompt;
+
+      const evalResult = await runEvaluatorAgent({
+        lmClient: this.lmClient,
+        userPrompt: evalPrompt,
+        plan,
+        workers: session.runState.workers,
+        gateResult,
+        roundHistory: session.runState.roundHistory,
+        modelId: settings.evaluatorModelId || undefined,
+        signal: abortController.signal,
+      });
+
+      this.recordSessionTokens(
+        session,
+        'evaluator',
+        evalResult.response.inputTokens,
+        evalResult.response.outputTokens
+      );
+      session.runState.lastVerdict = evalResult.verdict;
+      session.runState.roundHistory.push({
+        iteration,
+        gateSucceeded: gateResult.succeeded,
+        gateSummary: gateResult.summary,
+        evalApproved: evalResult.verdict.approved,
+        evalScore: evalResult.verdict.score,
+        evalSummary: evalResult.verdict.summary,
+      });
+
+      const reportRecord: EvalReportRecord = {
+        id: crypto.randomBytes(4).toString('hex'),
+        runNumber: currentRunNumber,
+        iteration,
+        timestamp: new Date().toISOString(),
+        gateSucceeded: gateResult.succeeded,
+        gateSummary: gateResult.summary,
+        failureLog: gateResult.failureLog,
+        verdict: evalResult.verdict,
+        changedFiles: gateResult.changedFiles,
+        evaluatorModelId: evalResult.response.modelName || evalResult.response.modelId,
+        inputTokens: evalResult.response.inputTokens,
+        outputTokens: evalResult.response.outputTokens,
+      };
+      session = await this.sessionStore.appendEvalArtifact(session, reportRecord);
+
+      await this.appendSessionLog(
+        session,
+        'Evaluator',
+        'high',
+        `${evalResult.verdict.approved ? 'APPROVED' : 'CHANGES REQUESTED'} (score ${evalResult.verdict.score.toFixed(2)}): ${evalResult.verdict.summary}`
+      );
+
+      if (evalResult.verdict.approved) {
+        await this.worktreeManager.cleanupWorkers(wtCtx);
+        this.activeRunWorktrees.delete(session.sessionId);
+        session.worktree = toPersistedWorktreeInfo(wtCtx);
+        session.changesStatus = gateResult.changedFiles.length > 0 ? 'staged' : 'none';
+        session.runState.phase = 'awaiting_review';
+        await this.sessionStore.saveSession(session);
+        this.emit();
+        return structuredClone(session.runState);
+      }
+
+      feedbackByWorker = evalResult.verdict.feedbackByWorker;
+    }
+
+    // Max iterations exhausted without Evaluator approval:
+    // Clean up worker branches, but KEEP staging worktree if there are changed files so the user
+    // can inspect diffs, discard files, refine, edit plan.md, or re-plan!
+    await this.worktreeManager.cleanupWorkers(wtCtx);
+    this.activeRunWorktrees.delete(session.sessionId);
+
+    const survivingFiles = await this.worktreeManager
+      .getStagingChangedFiles(wtCtx)
+      .catch(() => session.runState.changedFiles);
+
+    if (survivingFiles.length > 0) {
+      session.worktree = toPersistedWorktreeInfo(wtCtx);
+      session.changesStatus = 'staged';
+      session.runState.changedFiles = survivingFiles;
+      session.runState.stagingBranch = wtCtx.stagingBranch;
+    } else {
+      await this.worktreeManager.cleanupStaging(wtCtx).catch(() => undefined);
+      session.worktree = null;
+      session.changesStatus = 'none';
+      session.runState.stagingBranch = null;
+      session.runState.changedFiles = [];
+    }
+
+    session.runState.phase = 'halted';
+    await this.appendSessionLog(
+      session,
+      'Fleet',
+      'deterministic',
+      survivingFiles.length > 0
+        ? `Halted after ${maxRounds} iteration(s) without Evaluator approval. ${survivingFiles.length} changed file(s) preserved in isolated session worktree — inspect diffs, discard, edit plan.md, or re-plan.`
+        : `Halted after ${maxRounds} iteration(s) without Evaluator approval. Workspace untouched.`
+    );
+    return structuredClone(session.runState);
+  }
+
+  private async handleSessionRunError(
+    session: FleetSession,
+    abortController: AbortController,
+    err: unknown
+  ): Promise<FleetRunState> {
+    const inFlight = this.activeRunWorktrees.get(session.sessionId);
+    if (inFlight) {
+      await this.worktreeManager.cleanupWorkers(inFlight).catch(() => undefined);
+      // If this was a fresh run that errored/cancelled mid-flight without pre-existing staged changes, clean staging too
+      if (session.changesStatus !== 'staged') {
+        await this.worktreeManager.cleanupStaging(inFlight).catch(() => undefined);
+        session.worktree = null;
+        session.runState.stagingBranch = null;
+      }
+      this.activeRunWorktrees.delete(session.sessionId);
+    }
+
+    const msg = err instanceof Error ? err.message : String(err);
+    if (abortController.signal.aborted) {
+      session.runState.phase = 'cancelled';
+      await this.appendSessionLog(
+        session,
+        'Fleet',
+        'deterministic',
+        'Run cancelled by user. Ephemeral worker worktrees cleaned up.'
+      );
+    } else {
+      session.runState.phase = 'error';
+      session.runState.errorMessage = msg;
+      this.externalLog?.('Fleet', `Run failed: ${msg}`, err);
+      await this.appendSessionLog(session, 'Fleet', 'deterministic', `Error: ${msg}`);
+    }
+    return structuredClone(session.runState);
   }
 }

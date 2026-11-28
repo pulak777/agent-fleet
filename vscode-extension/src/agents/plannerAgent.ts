@@ -1,3 +1,4 @@
+import type { DetectedTestRunner } from '../git/gitRunner';
 import { findOwnedPathOverlaps } from '../tools/pathGuard';
 import { makePlannerTools } from '../tools/plannerTools';
 import type { ExecutionPlan, LmClient, LmResponse } from '../types';
@@ -11,6 +12,7 @@ export interface PlannerRunOptions {
   contextSnippets?: string[];
   maxWorkers: number;
   detectedTestCommand: string;
+  detectedRunners?: DetectedTestRunner[];
   modelId?: string;
   signal?: AbortSignal;
   onToolCall?: (toolName: string, input: Record<string, unknown>) => void;
@@ -27,10 +29,14 @@ export interface PlannerRunResult {
 
 /**
  * High-Capability Planner agent that inspects the workspace with read-only tools and
- * produces a validated, disjoint N-worker ExecutionPlan.
+ * produces a validated, disjoint, task-allocated ExecutionPlan.
  */
 export async function runPlannerAgent(options: PlannerRunOptions): Promise<PlannerRunResult> {
-  const systemPrompt = buildPlannerSystemPrompt(options.maxWorkers, options.detectedTestCommand);
+  const systemPrompt = buildPlannerSystemPrompt(
+    options.maxWorkers,
+    options.detectedTestCommand,
+    options.detectedRunners
+  );
   const tools = makePlannerTools(options.workspaceRoot);
 
   const contextBlock =

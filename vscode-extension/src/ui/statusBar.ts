@@ -21,6 +21,9 @@ export class FleetStatusBar implements vscode.Disposable {
       case 'planning':
         this.item.text = '$(sync~spin) Fleet: Planning (High)';
         break;
+      case 'plan_ready':
+        this.item.text = '$(list-tree) Fleet: Plan Ready';
+        break;
       case 'workers_running':
         this.item.text = `$(sync~spin) Fleet: ${state.workers.length} Workers (Low)${iter}`;
         break;

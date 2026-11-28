@@ -85,8 +85,22 @@ export async function executeMergeGate(options: {
   const stagedDiff = diffRes.stdout.slice(0, 40_000);
   const changedFiles = parseNameStatus(nameStatusRes.stdout);
 
+  const trimmedCmd = testCommand.trim();
+  if (!trimmedCmd) {
+    return {
+      iteration,
+      succeeded: true,
+      summary: `[Gate] All ${ctx.workers.length} worker branch(es) merged cleanly on iteration ${iteration} (no test command configured for this task).`,
+      failureLog: '',
+      stagingBranch: ctx.stagingBranch,
+      baseBranch: ctx.baseBranch,
+      stagedDiff,
+      changedFiles,
+    };
+  }
+
   // Run unified integration test command in the staging worktree
-  const testRes = await runShellCommand(testCommand, ctx.stagingWorktreePath, testTimeoutMs);
+  const testRes = await runShellCommand(trimmedCmd, ctx.stagingWorktreePath, testTimeoutMs);
   if (testRes.status !== 'passed') {
     const label =
       testRes.status === 'timeout'
@@ -97,7 +111,7 @@ export async function executeMergeGate(options: {
       succeeded: false,
       summary: `[Gate] Integration tests ${label} (iter ${iteration}).`,
       failureLog:
-        `Iteration ${iteration} \`${testCommand}\` ${label}:\n` +
+        `Iteration ${iteration} \`${trimmedCmd}\` ${label}:\n` +
         `STDOUT:\n${testRes.stdout}\nSTDERR:\n${testRes.stderr}`,
       stagingBranch: ctx.stagingBranch,
       baseBranch: ctx.baseBranch,
@@ -109,7 +123,7 @@ export async function executeMergeGate(options: {
   return {
     iteration,
     succeeded: true,
-    summary: `[Gate] All ${ctx.workers.length} worker branch(es) merged and \`${testCommand}\` passed on iteration ${iteration}.`,
+    summary: `[Gate] All ${ctx.workers.length} worker branch(es) merged and \`${trimmedCmd}\` passed on iteration ${iteration}.`,
     failureLog: '',
     stagingBranch: ctx.stagingBranch,
     baseBranch: ctx.baseBranch,

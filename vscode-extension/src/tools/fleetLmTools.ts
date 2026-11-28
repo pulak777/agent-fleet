@@ -106,15 +106,20 @@ async function executeFleetTask(options: {
     const sections: string[] = [];
 
     if (finalState.plan) {
+      const activeSession = orchestrator.getActiveSession();
       sections.push(
         [
           `### Execution Plan (${finalState.plan.subtasks.length} Parallel Workers)`,
+          activeSession ? `_Session_: **${activeSession.title}** (\`${activeSession.sessionId}\`)` : '',
           finalState.plan.summary,
           '',
           ...finalState.plan.subtasks.map(
             (s) => `- **${s.id}** (${s.role}): \`${s.ownedPaths.join(', ')}\``
           ),
-        ].join('\n')
+          activeSession?.planFilePath ? `\nSaved plan artifact: \`${activeSession.planFilePath}\`` : '',
+        ]
+          .filter((line) => line !== undefined)
+          .join('\n')
       );
     }
 

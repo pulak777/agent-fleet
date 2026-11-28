@@ -134,8 +134,36 @@
     },
     "commands": [
       {
+        "command": "agentFleet.newSession",
+        "title": "Agent Fleet: New Session"
+      },
+      {
+        "command": "agentFleet.switchSession",
+        "title": "Agent Fleet: Switch Session"
+      },
+      {
+        "command": "agentFleet.deleteSession",
+        "title": "Agent Fleet: Delete Active Session"
+      },
+      {
         "command": "agentFleet.runTask",
         "title": "Agent Fleet: Run Task"
+      },
+      {
+        "command": "agentFleet.replanSession",
+        "title": "Agent Fleet: Re-run Planning for Active Session"
+      },
+      {
+        "command": "agentFleet.executePlan",
+        "title": "Agent Fleet: Execute Active Session Plan"
+      },
+      {
+        "command": "agentFleet.openPlan",
+        "title": "Agent Fleet: Open Session Plan (plan.md)"
+      },
+      {
+        "command": "agentFleet.openEvalReport",
+        "title": "Agent Fleet: Open Session Evaluation Report"
       },
       {
         "command": "agentFleet.cancelTask",
@@ -206,7 +234,7 @@
         "agentFleet.testCommand": {
           "type": "string",
           "default": "",
-          "description": "Override the integration test command run by the Merge Gate. Leave blank to auto-detect (pytest, npm test, cargo test, go test)."
+          "description": "Override the integration verification/test command run by the Merge Gate. Leave blank to auto-detect from the project and let the Planner select the project-appropriate command."
         },
         "agentFleet.testTimeoutSeconds": {
           "type": "number",
