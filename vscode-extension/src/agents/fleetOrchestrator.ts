@@ -29,6 +29,7 @@ import {
   type ModelTier,
   type PersistedWorktreeInfo,
   type SessionChangesStatus,
+  type WorkerEvalVerdict,
 } from '../types';
 import { runEvaluatorAgent } from './evaluatorAgent';
 import { runPlannerAgent } from './plannerAgent';
@@ -904,6 +905,7 @@ export class FleetOrchestrator {
     }
 
     const testTimeoutMs = settings.testTimeoutSeconds * 1000;
+    const approvedVerdictsByWorker: Record<string, WorkerEvalVerdict> = {};
 
     for (let iteration = 1; iteration <= maxRounds; iteration++) {
       if (abortController.signal.aborted) {
@@ -920,6 +922,7 @@ export class FleetOrchestrator {
       const assignedSubtasks = hasTargetedFeedback
         ? activePlan.subtasks.filter((st) => Boolean(feedbackByWorker[st.id]))
         : activePlan.subtasks;
+      const executedWorkerIds = new Set(assignedSubtasks.map((s) => s.id));
 
       await this.appendSessionLog(
         session,
@@ -1064,15 +1067,13 @@ export class FleetOrchestrator {
         return structuredClone(session.runState);
       }
 
-      // High-Capability Evaluator (Always-on: diagnoses failures OR reviews passing diff)
+      // High-Capability Per-Worker Evaluator (reviews each worker's output individually)
       session.runState.phase = 'evaluating';
       await this.appendSessionLog(
         session,
         'Evaluator',
         'high',
-        gateResult.succeeded
-          ? 'Reviewing staged diff & test quality against acceptance criteria...'
-          : 'Diagnosing merge/test failure and preparing targeted worker feedback...'
+        `Individually evaluating ${executedWorkerIds.size}/${session.runState.workers.length} worker output(s) (${Object.keys(approvedVerdictsByWorker).length} previously approved)...`
       );
 
       const evalPrompt = userFeedback?.trim()
@@ -1086,6 +1087,8 @@ export class FleetOrchestrator {
         workers: session.runState.workers,
         gateResult,
         roundHistory: session.runState.roundHistory,
+        priorApprovedVerdicts: approvedVerdictsByWorker,
+        executedWorkerIds,
         modelId: settings.evaluatorModelId || undefined,
         signal: abortController.signal,
       });
@@ -1106,6 +1109,15 @@ export class FleetOrchestrator {
         evalSummary: evalResult.verdict.summary,
       });
 
+      // Track per-worker approval memory so approved workers are skipped on selective re-execution
+      for (const wv of evalResult.verdict.workerVerdicts ?? []) {
+        if (wv.approved) {
+          approvedVerdictsByWorker[wv.workerId] = wv;
+        } else {
+          delete approvedVerdictsByWorker[wv.workerId];
+        }
+      }
+
       const reportRecord: EvalReportRecord = {
         id: crypto.randomBytes(4).toString('hex'),
         runNumber: currentRunNumber,
@@ -1122,11 +1134,17 @@ export class FleetOrchestrator {
       };
       session = await this.sessionStore.appendEvalArtifact(session, reportRecord);
 
+      const perWorkerLog = (evalResult.verdict.workerVerdicts ?? [])
+        .map(
+          (wv) =>
+            `${wv.workerId}=${wv.approved ? (wv.carriedForward ? 'KEPT' : 'PASS') : 'RETRY'}(${wv.score.toFixed(2)})`
+        )
+        .join(', ');
       await this.appendSessionLog(
         session,
         'Evaluator',
         'high',
-        `${evalResult.verdict.approved ? 'APPROVED' : 'CHANGES REQUESTED'} (score ${evalResult.verdict.score.toFixed(2)}): ${evalResult.verdict.summary}`
+        `${evalResult.verdict.approved ? 'APPROVED' : 'SELECTIVE RETRY'} [${perWorkerLog || evalResult.verdict.score.toFixed(2)}]: ${evalResult.verdict.summary}`
       );
 
       if (evalResult.verdict.approved) {
@@ -1140,7 +1158,13 @@ export class FleetOrchestrator {
         return structuredClone(session.runState);
       }
 
-      feedbackByWorker = evalResult.verdict.feedbackByWorker;
+      feedbackByWorker = { ...evalResult.verdict.feedbackByWorker };
+      const rejectedWorkerIds = (evalResult.verdict.workerVerdicts ?? [])
+        .filter((wv) => !wv.approved)
+        .map((wv) => wv.workerId);
+      const lockedApprovedIds = (evalResult.verdict.workerVerdicts ?? [])
+        .filter((wv) => wv.approved)
+        .map((wv) => wv.workerId);
 
       // Before launching the next worker iteration, refine the plan using the Evaluation Report
       if (iteration < maxRounds) {
@@ -1153,7 +1177,7 @@ export class FleetOrchestrator {
           session,
           'Planner',
           'high',
-          `Refining plan.md from Iteration ${iteration} evaluation report before Iteration ${iteration + 1}...`
+          `Refining plan.md for rejected worker(s) [${rejectedWorkerIds.join(', ') || 'all'}] before Iteration ${iteration + 1}...`
         );
 
         try {
@@ -1165,16 +1189,23 @@ export class FleetOrchestrator {
           const refinePlannerPrompt = [
             session.runState.prompt,
             '',
-            '# Current Execution Plan (Failed Evaluation — Needs Refinement)',
+            '# Current Execution Plan (Per-Worker Evaluation Incomplete — Needs Selective Refinement)',
             JSON.stringify(activePlan, null, 2),
             '',
-            '# Latest Evaluation Report',
+            '# Latest Per-Worker Evaluation Report',
             evalReportMd,
             '',
-            '# Refinement Instructions',
-            '- Revise the ExecutionPlan to resolve the root causes, missing requirements, contract mismatches, testCommand issues, or worker failures identified in the Evaluation Report.',
-            '- Keep existing worker `id`s unchanged when their scope remains valid so their isolated worktrees can be reused; adjust `instructions`, `ownedPaths`, `testCommand`, or reallocate workers whenever needed to fix the failure.',
-          ].join('\n');
+            '# Selective Refinement Rules',
+            lockedApprovedIds.length > 0
+              ? `- ALREADY APPROVED workers (preserve their id, ownedPaths, and instructions verbatim so they are NOT re-executed): ${lockedApprovedIds.join(', ')}`
+              : '',
+            rejectedWorkerIds.length > 0
+              ? `- REJECTED workers to revise and send back for re-execution: ${rejectedWorkerIds.join(', ')}`
+              : '',
+            '- Revise the rejected worker(s)’ instructions, ownedPaths, or testCommand to resolve every issue identified in the evaluation report. Only reallocate or alter approved workers if a cross-worker architectural conflict strictly requires it.',
+          ]
+            .filter(Boolean)
+            .join('\n');
 
           const refinedPlannerRes = await runPlannerAgent({
             lmClient: this.lmClient,
@@ -1207,6 +1238,7 @@ export class FleetOrchestrator {
             refinedPlannerRes.totalOutputTokens
           );
 
+          const prevSubtasksById = new Map(activePlan.subtasks.map((s) => [s.id, s]));
           const refinedPlan = refinedPlannerRes.plan;
           activePlan = refinedPlan;
           session = await this.sessionStore.writePlanArtifact(session, refinedPlan);
@@ -1221,6 +1253,19 @@ export class FleetOrchestrator {
               role: refinedPlan.subtasks[idx].role,
               ownedPaths: refinedPlan.subtasks[idx].ownedPaths,
             }));
+            // If Planner explicitly altered an approved worker's instructions or ownedPaths, mark it for re-execution too
+            for (const st of refinedPlan.subtasks) {
+              const prev = prevSubtasksById.get(st.id);
+              const changedSpec =
+                !prev ||
+                prev.instructions.trim() !== st.instructions.trim() ||
+                prev.ownedPaths.join('|') !== st.ownedPaths.join('|');
+              if (changedSpec && !feedbackByWorker[st.id] && approvedVerdictsByWorker[st.id]) {
+                delete approvedVerdictsByWorker[st.id];
+                feedbackByWorker[st.id] =
+                  'The Planner updated your subtask specification during plan refinement. Apply the revised instructions and commit.';
+              }
+            }
           } else {
             const nextSubRunId = crypto.randomBytes(4).toString('hex');
             wtCtx = await this.worktreeManager.replaceWorkerWorktrees(
@@ -1240,6 +1285,9 @@ export class FleetOrchestrator {
               toolCalls: 0,
             }));
             // Newly allocated workers must all execute their refined subtasks
+            for (const key of Object.keys(approvedVerdictsByWorker)) {
+              delete approvedVerdictsByWorker[key];
+            }
             feedbackByWorker = {};
           }
 
@@ -1258,7 +1306,7 @@ export class FleetOrchestrator {
             session,
             'Planner',
             'high',
-            `Plan refinement fallback (${msg}); proceeding to Iteration ${iteration + 1} with existing plan and Evaluator feedback.`
+            `Plan refinement fallback (${msg}); proceeding to Iteration ${iteration + 1} with existing plan and selective worker feedback.`
           );
         }
       }

@@ -53,6 +53,13 @@ export interface ChangedFileSummary {
   status: 'A' | 'M' | 'D' | 'R' | string;
 }
 
+export interface WorkerDiffSummary {
+  workerId: string;
+  diff: string;
+  changedFiles: ChangedFileSummary[];
+  mergeConflict?: string;
+}
+
 export interface GateResult {
   iteration: number;
   succeeded: boolean;
@@ -62,6 +69,20 @@ export interface GateResult {
   baseBranch: string;
   stagedDiff: string;
   changedFiles: ChangedFileSummary[];
+  workerDiffs?: Record<string, WorkerDiffSummary>;
+}
+
+export interface WorkerEvalVerdict {
+  workerId: string;
+  role: string;
+  approved: boolean;
+  score: number;
+  summary: string;
+  issues: string[];
+  feedback: string;
+  changedFiles: ChangedFileSummary[];
+  /** True when carried forward from a previously approved iteration without re-running the Evaluator LLM. */
+  carriedForward?: boolean;
 }
 
 export interface EvalVerdict {
@@ -70,6 +91,7 @@ export interface EvalVerdict {
   summary: string;
   issues: string[];
   feedbackByWorker: Record<string, string>;
+  workerVerdicts?: WorkerEvalVerdict[];
 }
 
 export interface RoundRecord {

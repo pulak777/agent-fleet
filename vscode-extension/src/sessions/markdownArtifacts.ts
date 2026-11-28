@@ -286,6 +286,27 @@ export function serializeSingleEvalReportToMarkdown(report: EvalReportRecord): s
 
   lines.push('', '### Evaluator Summary', report.verdict.summary || '_No summary provided._', '');
 
+  if (report.verdict.workerVerdicts && report.verdict.workerVerdicts.length > 0) {
+    lines.push(
+      '### Per-Worker Evaluation',
+      '',
+      '| Worker | Role | Status | Score | Summary |',
+      '| --- | --- | --- | --- | --- |'
+    );
+    for (const wv of report.verdict.workerVerdicts) {
+      const st = wv.approved
+        ? wv.carriedForward
+          ? 'APPROVED (kept)'
+          : 'APPROVED'
+        : 'RETRY REQUIRED';
+      const safeSummary = (wv.summary || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      lines.push(
+        `| \`${wv.workerId}\` | ${wv.role.replace(/\|/g, '\\|')} | **${st}** | ${wv.score.toFixed(2)} | ${safeSummary} |`
+      );
+    }
+    lines.push('');
+  }
+
   if (report.verdict.issues.length > 0) {
     lines.push('### Identified Issues');
     for (const issue of report.verdict.issues) {

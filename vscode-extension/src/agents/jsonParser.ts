@@ -1,4 +1,10 @@
-import type { EvalVerdict, ExecutionPlan, Subtask } from '../types';
+import type {
+  ChangedFileSummary,
+  EvalVerdict,
+  ExecutionPlan,
+  Subtask,
+  WorkerEvalVerdict,
+} from '../types';
 
 const JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/i;
 
@@ -102,5 +108,49 @@ export function parseEvalVerdict(rawText: string, gateSucceeded: boolean): EvalV
     summary,
     issues,
     feedbackByWorker,
+  };
+}
+
+export function parseWorkerEvalVerdict(
+  rawText: string,
+  meta: { workerId: string; role: string; changedFiles: ChangedFileSummary[] }
+): WorkerEvalVerdict {
+  const data = extractJsonObject(rawText);
+  const approved = Boolean(data.approved);
+  const rawScore = Number(data.score);
+  const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : approved ? 1 : 0;
+  const summary = String(
+    data.summary || (approved ? `Approved ${meta.workerId}.` : `Changes requested for ${meta.workerId}.`)
+  ).trim();
+  const issues = Array.isArray(data.issues)
+    ? data.issues.map((i) => String(i).trim()).filter(Boolean)
+    : [];
+
+  let feedback = typeof data.feedback === 'string' ? data.feedback.trim() : '';
+  if (
+    !feedback &&
+    data.feedbackByWorker &&
+    typeof data.feedbackByWorker === 'object' &&
+    !Array.isArray(data.feedbackByWorker)
+  ) {
+    const fbMap = data.feedbackByWorker as Record<string, unknown>;
+    const matched = fbMap[meta.workerId] ?? Object.values(fbMap)[0];
+    if (typeof matched === 'string') {
+      feedback = matched.trim();
+    }
+  }
+  if (!approved && !feedback) {
+    feedback = issues.length > 0 ? issues.join('\n') : summary;
+  }
+
+  return {
+    workerId: meta.workerId,
+    role: meta.role,
+    approved,
+    score,
+    summary,
+    issues,
+    feedback: approved ? '' : feedback,
+    changedFiles: meta.changedFiles,
   };
 }

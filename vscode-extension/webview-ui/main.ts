@@ -405,15 +405,28 @@ function renderPipelineTab(session: FleetSession | null, active: boolean): strin
       </div>`
     : '';
 
+  const workerVerdictMap = new Map(
+    (r?.lastVerdict?.workerVerdicts ?? []).map((wv) => [wv.workerId, wv])
+  );
+
   const workerLanesHtml =
     r && r.workers.length > 0
       ? r.workers
-          .map(
-            (w) => `
+          .map((w) => {
+            const wv = workerVerdictMap.get(w.workerId);
+            const evalBadgeHtml = wv
+              ? `<span class="badge ${wv.approved ? 'ok' : 'warn'}" title="${escapeHtml(wv.summary)}">${
+                  wv.approved ? (wv.carriedForward ? 'Kept' : 'Eval ✓') : 'Retry'
+                } ${wv.score.toFixed(2)}</span>`
+              : '';
+            return `
         <div class="worker-lane ${escapeHtml(w.status)}">
-          <div class="row" style="justify-content: space-between;">
+          <div class="row wrap" style="justify-content: space-between;">
             <strong>${escapeHtml(w.workerId)} · ${escapeHtml(w.role)}</strong>
-            <span class="badge ${workerBadgeClass(w.status)}">${escapeHtml(w.status)}</span>
+            <div class="row" style="gap:4px;">
+              ${evalBadgeHtml}
+              <span class="badge ${workerBadgeClass(w.status)}">${escapeHtml(w.status)}</span>
+            </div>
           </div>
           <div class="paths">${escapeHtml(w.ownedPaths.join(', '))}</div>
           <div class="muted">${
@@ -423,8 +436,8 @@ function renderPipelineTab(session: FleetSession | null, active: boolean): strin
           }</div>
           ${w.error ? `<div style="color:#f87171;font-size:11px;">${escapeHtml(w.error)}</div>` : ''}
           ${!w.error && w.summary ? `<div class="muted">${escapeHtml(w.summary.slice(0, 180))}</div>` : ''}
-        </div>`
-          )
+        </div>`;
+          })
           .join('')
       : r?.plan && r.plan.subtasks.length > 0
         ? r.plan.subtasks
@@ -726,6 +739,7 @@ function renderPlanTab(session: FleetSession | null, active: boolean): string {
 function renderSingleEvalCard(rec: EvalReportRecord): string {
   const approved = rec.verdict.approved;
   const feedbackEntries = Object.entries(rec.verdict.feedbackByWorker ?? {});
+  const workerVerdicts = rec.verdict.workerVerdicts ?? [];
 
   return `
     <div class="eval-card ${approved ? 'approved' : 'rejected'}">
@@ -738,6 +752,27 @@ function renderSingleEvalCard(rec: EvalReportRecord): string {
       </div>
       <div class="muted">${escapeHtml(rec.timestamp.slice(0, 19).replace('T', ' '))}${rec.evaluatorModelId ? ` · ${escapeHtml(rec.evaluatorModelId)}` : ''}</div>
       <div>${escapeHtml(rec.verdict.summary)}</div>
+      ${
+        workerVerdicts.length > 0
+          ? `<div class="col" style="gap:4px;">
+              <div class="muted" style="font-weight:600;">Individual Worker Evaluations:</div>
+              ${workerVerdicts
+                .map(
+                  (wv) => `
+                <div class="worker-lane">
+                  <div class="row wrap" style="justify-content: space-between;">
+                    <strong>${escapeHtml(wv.workerId)} · ${escapeHtml(wv.role)}</strong>
+                    <span class="badge ${wv.approved ? 'ok' : 'warn'}">${
+                      wv.approved ? (wv.carriedForward ? 'KEPT' : 'PASS') : 'RETRY'
+                    } ${wv.score.toFixed(2)}</span>
+                  </div>
+                  <div class="muted">${escapeHtml(wv.summary)}</div>
+                </div>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
       ${
         rec.verdict.issues.length > 0
           ? `<div>

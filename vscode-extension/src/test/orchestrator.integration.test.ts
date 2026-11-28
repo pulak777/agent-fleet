@@ -36,7 +36,7 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
 
   it('runs High Planner -> 2 Low Parallel Workers -> Deterministic Gate -> High Evaluator reject/fix/approve while keeping main working tree untouched', async () => {
     let plannerCalls = 0;
-    let evaluatorCalls = 0;
+    const evalCallsByWorker: Record<string, number> = {};
     let sawEvalReportInPlannerRefine = false;
     const workerCallsById: Record<string, number> = {};
 
@@ -45,9 +45,11 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         if (options.role === 'planner') {
           expect(options.tier).toBe('high');
           plannerCalls += 1;
-          if (options.userPrompt.includes('# Latest Evaluation Report')) {
+          if (options.userPrompt.includes('# Latest Per-Worker Evaluation Report')) {
             sawEvalReportInPlannerRefine = true;
             expect(options.userPrompt).toContain('missing TypeError validation');
+            expect(options.userPrompt).toContain('ALREADY APPROVED workers');
+            expect(options.userPrompt).toContain('worker-test');
           }
           // Attempt 1 intentionally returns overlapping paths to verify disjoint validation retry
           if (plannerCalls === 1) {
@@ -147,27 +149,27 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
           };
         }
 
-        // Evaluator (high tier)
+        // Per-Worker Evaluator (high tier)
         expect(options.role).toBe('evaluator');
         expect(options.tier).toBe('high');
-        evaluatorCalls += 1;
+        const isImplEval = options.userPrompt.includes('# Target Worker Under Review: worker-impl');
+        const evalWid = isImplEval ? 'worker-impl' : 'worker-test';
+        evalCallsByWorker[evalWid] = (evalCallsByWorker[evalWid] ?? 0) + 1;
 
-        if (evaluatorCalls === 1) {
-          // Even though tests passed on Round 1, high-tier Evaluator catches missing TypeError validation!
+        if (isImplEval && evalCallsByWorker[evalWid] === 1) {
+          // Round 1: worker-impl is rejected individually due to missing TypeError validation
           return {
             modelId: 'high-opus',
             modelName: 'High Opus',
-            inputTokens: 150,
-            outputTokens: 90,
+            inputTokens: 120,
+            outputTokens: 70,
             toolCallsExecuted: 0,
             text: JSON.stringify({
               approved: false,
               score: 0.6,
-              summary: 'Tests passed, but math.mjs is missing TypeError validation required by acceptance criteria.',
+              summary: 'math.mjs is missing TypeError validation required by acceptance criteria.',
               issues: ['add(a, b) does not throw TypeError for non-number inputs'],
-              feedbackByWorker: {
-                'worker-impl': 'Add TypeError check when a or b is not a number in math.mjs.',
-              },
+              feedback: 'Add TypeError check when a or b is not a number in math.mjs.',
             }),
           };
         }
@@ -175,15 +177,15 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
         return {
           modelId: 'high-opus',
           modelName: 'High Opus',
-          inputTokens: 150,
-          outputTokens: 60,
+          inputTokens: 110,
+          outputTokens: 50,
           toolCallsExecuted: 0,
           text: JSON.stringify({
             approved: true,
             score: 0.98,
-            summary: 'Implementation and tests satisfy all acceptance criteria.',
+            summary: `${evalWid} satisfies all acceptance criteria.`,
             issues: [],
-            feedbackByWorker: {},
+            feedback: '',
           }),
         };
       },
@@ -210,14 +212,18 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
       settings,
     });
 
-    expect(plannerCalls).toBe(3); // Attempt 1 overlapping retry + initial valid plan + post-eval plan refinement before Round 2
+    expect(plannerCalls).toBe(3); // Attempt 1 overlapping retry + initial valid plan + post-eval selective refinement before Round 2
     expect(sawEvalReportInPlannerRefine).toBe(true);
-    expect(evaluatorCalls).toBe(2); // Round 1 rejected on pass-review, Round 2 approved
-    expect(workerCallsById['worker-impl']).toBe(2); // Re-ran on Round 2 due to targeted feedback
-    expect(workerCallsById['worker-test']).toBe(1); // Skipped on Round 2 because it needed no fixes!
+    // Individual per-worker evaluation + 0-token carry-forward of unchanged approved worker on Round 2:
+    expect(evalCallsByWorker['worker-impl']).toBe(2); // Round 1 rejected, Round 2 approved
+    expect(evalCallsByWorker['worker-test']).toBe(1); // Approved on Round 1, carried forward with 0 tokens on Round 2!
+    // Selective re-execution:
+    expect(workerCallsById['worker-impl']).toBe(2); // Re-ran on Round 2 due to individual rejection
+    expect(workerCallsById['worker-test']).toBe(1); // Skipped on Round 2 because it was already approved!
 
     expect(state.phase).toBe('awaiting_review');
     expect(state.lastVerdict?.approved).toBe(true);
+    expect(state.lastVerdict?.workerVerdicts?.find((v) => v.workerId === 'worker-test')?.carriedForward).toBe(true);
     expect(state.changedFiles.map((f) => f.path).sort()).toEqual(['math.mjs', 'test_math.mjs']);
 
     // Verify telemetry tracks High-Tier vs Low-Tier offload

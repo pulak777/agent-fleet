@@ -1,4 +1,4 @@
-import type { ChangedFileSummary, GateResult } from '../types';
+import type { ChangedFileSummary, GateResult, WorkerDiffSummary } from '../types';
 import { runGit, runShellCommand } from './gitRunner';
 import type { RunWorktreeContext, WorktreeManager } from './worktreeManager';
 
@@ -19,6 +19,25 @@ export function parseNameStatus(output: string): ChangedFileSummary[] {
   return files;
 }
 
+async function collectWorkerDiffs(
+  ctx: RunWorktreeContext
+): Promise<Record<string, WorkerDiffSummary>> {
+  const result: Record<string, WorkerDiffSummary> = {};
+  const diffBase = ctx.iterationBaseCommit || ctx.baseCommit;
+  for (const worker of ctx.workers) {
+    const [diffRes, statusRes] = await Promise.all([
+      runGit(ctx.repoDir, ['diff', `${diffBase}..${worker.branch}`]),
+      runGit(ctx.repoDir, ['diff', '--name-status', `${diffBase}..${worker.branch}`]),
+    ]);
+    result[worker.workerId] = {
+      workerId: worker.workerId,
+      diff: diffRes.stdout.slice(0, 16_000),
+      changedFiles: parseNameStatus(statusRes.stdout),
+    };
+  }
+  return result;
+}
+
 /**
  * Deterministic zero-LLM-token merge & integration test gate.
  * Runs inside the dedicated staging worktree so the user's active VS Code workspace
@@ -34,6 +53,8 @@ export async function executeMergeGate(options: {
 }): Promise<GateResult> {
   const { ctx, worktreeManager, iteration, testCommand, testTimeoutMs, failedWorkers = [] } = options;
 
+  const workerDiffs = await collectWorkerDiffs(ctx);
+
   try {
     await worktreeManager.resetStagingWorktree(ctx);
   } catch (err) {
@@ -46,6 +67,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff: '',
       changedFiles: [],
+      workerDiffs,
     };
   }
 
@@ -60,6 +82,9 @@ export async function executeMergeGate(options: {
     ]);
     if (mergeRes.returncode !== 0) {
       const conflictDiff = (await runGit(ctx.stagingWorktreePath, ['diff'])).stdout.slice(-2500);
+      if (workerDiffs[worker.workerId]) {
+        workerDiffs[worker.workerId].mergeConflict = conflictDiff;
+      }
       await worktreeManager.resetStagingWorktree(ctx).catch(() => undefined);
       return {
         iteration,
@@ -72,6 +97,7 @@ export async function executeMergeGate(options: {
         baseBranch: ctx.baseBranch,
         stagedDiff: '',
         changedFiles: [],
+        workerDiffs,
       };
     }
   }
@@ -99,6 +125,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff,
       changedFiles,
+      workerDiffs,
     };
   }
 
@@ -115,6 +142,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff,
       changedFiles,
+      workerDiffs,
     };
   }
 
@@ -129,6 +157,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff,
       changedFiles,
+      workerDiffs,
     };
   }
 
@@ -143,6 +172,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff,
       changedFiles,
+      workerDiffs,
     };
   }
 
@@ -164,6 +194,7 @@ export async function executeMergeGate(options: {
       baseBranch: ctx.baseBranch,
       stagedDiff,
       changedFiles,
+      workerDiffs,
     };
   }
 
@@ -176,5 +207,6 @@ export async function executeMergeGate(options: {
     baseBranch: ctx.baseBranch,
     stagedDiff,
     changedFiles,
+    workerDiffs,
   };
 }

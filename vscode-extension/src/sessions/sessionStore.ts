@@ -397,6 +397,11 @@ export class SessionStore {
       compact.runState.lastGateResult.stagedDiff =
         compact.runState.lastGateResult.stagedDiff.slice(0, 4000);
     }
+    if (compact.runState.lastGateResult?.workerDiffs) {
+      for (const wd of Object.values(compact.runState.lastGateResult.workerDiffs)) {
+        wd.diff = wd.diff.slice(0, 1500);
+      }
+    }
     return compact;
   }
 

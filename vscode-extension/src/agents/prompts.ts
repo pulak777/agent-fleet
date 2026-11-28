@@ -1,5 +1,12 @@
 import type { DetectedTestRunner } from '../git/gitRunner';
-import type { ExecutionPlan, GateResult, RoundRecord, Subtask, WorkerRunReport } from '../types';
+import type {
+  ExecutionPlan,
+  GateResult,
+  RoundRecord,
+  Subtask,
+  WorkerDiffSummary,
+  WorkerRunReport,
+} from '../types';
 
 export function buildPlannerSystemPrompt(
   maxWorkers: number,
@@ -178,6 +185,101 @@ export function buildEvaluatorUserPrompt(options: {
     options.gateResult.stagedDiff
       ? `\`\`\`diff\n${options.gateResult.stagedDiff}\n\`\`\``
       : '(no diff available)',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildWorkerEvaluatorSystemPrompt(): string {
+  return [
+    'You are the High-Capability Evaluator reviewing ONE individual worker agent’s output inside a multi-agent coding fleet.',
+    'Each worker owns strictly disjoint files in its own Git worktree. Approved workers will be locked in and NOT re-executed; only rejected workers are selectively sent back for fixes.',
+    '',
+    'Your job:',
+    '- Critically review THIS worker’s diff and report against its assigned Subtask instructions, `ownedPaths`, and the relevant Acceptance Criteria.',
+    '- If the Merge & Test Gate FAILED:',
+    '  * Check whether the failure is caused by THIS worker’s files, missing exports, contract mismatch, or tests.',
+    '  * If THIS worker contributed to the failure or left gaps in its own subtask, set `approved: false` and give surgical, file-specific `feedback` scoped strictly to this worker’s `ownedPaths`.',
+    '  * If the failure is clearly isolated to a DIFFERENT worker’s files and THIS worker’s output fully satisfies its own subtask contract, you may set `approved: true` so this worker is not redundantly re-run.',
+    '- If the Merge & Test Gate PASSED:',
+    '  * Catch missing requirements, subtle edge-case bugs, security issues, or weak/tautological tests inside THIS worker’s diff.',
+    '  * Only set `approved: true` if THIS worker’s subtask genuinely meets its specification and quality bar.',
+    '',
+    'Return ONLY a valid JSON object matching this exact schema (wrapped in ```json ... ```):',
+    '```json',
+    '{',
+    '  "approved": true,',
+    '  "score": 0.95,',
+    '  "summary": "Concise verdict for this worker",',
+    '  "issues": ["Issue 1 (empty array if approved)"],',
+    '  "feedback": "Concrete file-specific fix instructions for this worker (empty string if approved)"',
+    '}',
+    '```',
+  ].join('\n');
+}
+
+export function buildWorkerEvaluatorUserPrompt(options: {
+  userPrompt: string;
+  plan: ExecutionPlan;
+  subtask: Subtask;
+  worker: WorkerRunReport;
+  workerDiff?: WorkerDiffSummary;
+  gateResult: GateResult;
+  roundHistory: RoundRecord[];
+}): string {
+  const historyText =
+    options.roundHistory.length > 0
+      ? options.roundHistory
+          .slice(-3)
+          .map(
+            (r) =>
+              `- Round ${r.iteration}: gate=${r.gateSucceeded ? 'PASS' : 'FAIL'} | eval=${r.evalApproved ? 'APPROVED' : 'REJECTED'} (${r.evalScore.toFixed(2)}): ${r.evalSummary}`
+          )
+          .join('\n')
+      : '(first round)';
+
+  const changedList =
+    options.workerDiff && options.workerDiff.changedFiles.length > 0
+      ? options.workerDiff.changedFiles.map((f) => `- [${f.status}] ${f.path}`).join('\n')
+      : '(no changed files on this worker branch)';
+
+  const diffBody =
+    options.workerDiff?.diff?.trim() ||
+    (options.gateResult.stagedDiff && options.plan.subtasks.length === 1
+      ? options.gateResult.stagedDiff.slice(0, 16_000)
+      : '');
+
+  return [
+    `# Target Worker Under Review: ${options.worker.workerId} (${options.worker.role})`,
+    `Owned paths: ${options.subtask.ownedPaths.join(', ')}`,
+    `Worker status: ${options.worker.status}`,
+    `Worker summary: ${options.worker.summary || options.worker.error || '(none)'}`,
+    '',
+    `# Overall Task & Plan Summary`,
+    `Prompt: ${options.userPrompt}`,
+    `Plan: ${options.plan.summary}`,
+    options.plan.acceptanceCriteria.length > 0
+      ? `Acceptance Criteria:\n${options.plan.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`
+      : '',
+    '',
+    `# Assigned Subtask Instructions (${options.subtask.id})`,
+    options.subtask.instructions,
+    '',
+    `# Prior Round History`,
+    historyText,
+    '',
+    `# Merge & Test Gate Outcome (Iteration ${options.gateResult.iteration})`,
+    `Status: ${options.gateResult.succeeded ? 'PASSED' : 'FAILED'}`,
+    `Summary: ${options.gateResult.summary}`,
+    options.gateResult.failureLog
+      ? `\nGate Failure Log:\n\`\`\`\n${options.gateResult.failureLog.slice(-4000)}\n\`\`\``
+      : '',
+    '',
+    `# This Worker's Changed Files`,
+    changedList,
+    '',
+    `# This Worker's Git Diff (${options.worker.branch})`,
+    diffBody ? `\`\`\`diff\n${diffBody}\n\`\`\`` : '(no diff available for this worker)',
   ]
     .filter(Boolean)
     .join('\n');
