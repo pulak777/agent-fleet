@@ -1,7 +1,5 @@
 # Agent Fleet — Tiered Multi-Agent Coding Fleet for VS Code
 
-![Agent Fleet](assets/social-preview.jpg)
-
 A pure TypeScript **VS Code extension** that orchestrates a **tiered multi-agent coding pipeline** using VS Code's native Language Model API (`vscode.lm`) and isolated **Git worktrees** — keeping your active editor, working tree, and Source Control untouched while parallel agents build, merge, test, and evaluate changes across independent sessions.
 
 ---
@@ -46,8 +44,6 @@ flowchart TD
 ```text
 agent-fleet/
 ├── README.md                                           # Project documentation
-├── assets/
-│   └── social-preview.jpg                              # Project banner image
 └── vscode-extension/
     ├── package.json                                    # Extension manifest, commands, LM tools & settings
     ├── esbuild.config.mjs                              # Bundles extension host (Node) & webview UI (Browser)
