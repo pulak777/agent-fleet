@@ -6,34 +6,69 @@ import type {
   WorkerEvalVerdict,
 } from '../types';
 
-const JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/i;
-
-export function extractJsonObject(rawText: string): Record<string, unknown> {
-  const trimmed = (rawText ?? '').trim();
-  const fenceMatch = JSON_FENCE_RE.exec(trimmed);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
-
+function asObject(text: string): Record<string, unknown> | undefined {
   try {
-    const parsed = JSON.parse(candidate);
+    const parsed = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // Fallback to slicing outermost braces
+    // not valid JSON
+  }
+  return undefined;
+}
+
+// Returns the index of the `}` closing the object opened at `start`, ignoring braces inside strings.
+function findBalancedEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+      }
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}' && --depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function extractJsonObject(rawText: string): Record<string, unknown> {
+  const trimmed = (rawText ?? '').trim();
+
+  const whole = asObject(trimmed);
+  if (whole) {
+    return whole;
   }
 
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error('Model response did not contain a valid JSON object.');
+  // Scan every top-level `{` so code fences embedded in string values or prose
+  // around the JSON cannot truncate or hide the object.
+  let from = trimmed.indexOf('{');
+  while (from !== -1) {
+    const end = findBalancedEnd(trimmed, from);
+    if (end === -1) {
+      break;
+    }
+    const obj = asObject(trimmed.slice(from, end + 1));
+    if (obj) {
+      return obj;
+    }
+    from = trimmed.indexOf('{', from + 1);
   }
 
-  const sliced = candidate.slice(start, end + 1);
-  const parsed = JSON.parse(sliced);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Parsed JSON value is not an object.');
-  }
-  return parsed as Record<string, unknown>;
+  throw new Error(
+    from === -1 && !trimmed.includes('{')
+      ? 'Model response did not contain a valid JSON object.'
+      : 'Model response did not contain a complete, valid JSON object (it may be truncated or malformed).'
+  );
 }
 
 export function parseExecutionPlan(

@@ -89,7 +89,7 @@ export async function runPlannerAgent(options: PlannerRunOptions): Promise<Plann
       lastError = err instanceof Error ? err.message : String(err);
       const preview = response.text.trim().slice(0, 220).replace(/\s+/g, ' ');
       options.onLog?.(
-        `Attempt ${attempt}/2 rejected (${lastError}). Response preview: "${preview || '<empty>'}"`
+        `Attempt ${attempt}/2 rejected (${lastError}). Response length ${response.text.length} chars. Response preview: "${preview || '<empty>'}"`
       );
       userPrompt =
         `${options.userPrompt}${repoMapBlock}${contextBlock}\n\n` +
