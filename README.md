@@ -27,10 +27,10 @@ flowchart TD
     Planner -->|"Saves & validates plan.md"| Worktrees["WorktreeManager\nCreates isolated worker + session staging worktrees"]
 
     subgraph Loop["Iterative Execution & Verification Loop (1..maxIterations)"]
-        Worktrees --> Workers["2. Parallel Low-Tier Workers (vscode.lm)\nSandboxed per worktree + strict ownedPaths guard"]
-        Workers --> Gate["3. Deterministic Merge & Test Gate (0 LLM Tokens)\nMerges worker branches into staging & runs project testCommand"]
-        Gate --> Eval["4. High-Capability Evaluator (vscode.lm)\nReviews unified git diff, acceptance criteria & test logs"]
-        Eval -->|"Changes requested:\ntargeted feedbackByWorker"| Workers
+        Worktrees --> Workers["2. Parallel Low-Tier Workers (vscode.lm)\nSandboxed in session worktree + strict ownedPaths guard"]
+        Workers --> Gate["3. Deterministic Merge & Test Gate (0 LLM Tokens)\nVerifies staged branch & runs project testCommand"]
+        Gate --> Eval["4. High-Capability Evaluator (vscode.lm)\nReviews per-worker diffs, acceptance criteria & test logs"]
+        Eval -->|"Eval failed:\neval output -> Planner creates Plan vN\n& dispatches required worker(s)"| Planner
     end
 
     Eval -->|"Saves eval-report.md"| Review["Post-Evaluation Session State\n(Review Ready or Halted — staging worktree preserved)"]

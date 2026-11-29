@@ -34,6 +34,7 @@ import {
   type PlanVersionRecord,
   type SessionChangesStatus,
   type WorkerEvalVerdict,
+  type WorkerRunReport,
 } from '../types';
 import { runEvaluatorAgent } from './evaluatorAgent';
 import { runPlannerAgent } from './plannerAgent';
@@ -780,7 +781,17 @@ export class FleetOrchestrator {
           JSON.stringify(session.runState.plan, null, 2)
         );
       }
-      if (session.runState.lastVerdict) {
+      const latestEvalReport =
+        session.evalReports.length > 0
+          ? session.evalReports[session.evalReports.length - 1]
+          : null;
+      if (latestEvalReport) {
+        replanContextParts.push(
+          '',
+          '# Latest Per-Worker Evaluation Report',
+          serializeSingleEvalReportToMarkdown(latestEvalReport)
+        );
+      } else if (session.runState.lastVerdict) {
         const v = session.runState.lastVerdict;
         replanContextParts.push(
           '',
@@ -949,18 +960,250 @@ export class FleetOrchestrator {
   }
 
   /**
-   * Runs additional Worker -> Merge Gate -> Evaluator round(s) directly on top of the session's
-   * staged changes (available in BOTH passing `awaiting_review` and failing `halted` scenarios).
+   * Sends a failed evaluation output to the High-Capability Planner so it creates Plan Version N (`v2`, `v3`, ...)
+   * and computes the exact worker set to dispatch next (preserving unchanged approved workers, revising failed workers,
+   * or re-allocating 1..maxWorkers when splitting/consolidating/adding workers).
+   */
+  private async createNextPlanVersionFromFailedEval(params: {
+    session: FleetSession;
+    prevPlan: ExecutionPlan;
+    prevPlanVersion: number;
+    evalReport: EvalReportRecord;
+    priorWorkers: WorkerRunReport[];
+    approvedVerdictsByWorker: Record<string, WorkerEvalVerdict>;
+    inspectionRoot: string;
+    settings: FleetSettings;
+    targetRunNumber: number;
+    targetIteration: number;
+    userFeedback?: string;
+    abortController: AbortController;
+  }): Promise<{
+    session: FleetSession;
+    plan: ExecutionPlan;
+    approvedVerdictsByWorker: Record<string, WorkerEvalVerdict>;
+    workersToRun: Set<string>;
+    feedbackByWorker: Record<string, string>;
+  }> {
+    let { session } = params;
+    const {
+      prevPlan,
+      prevPlanVersion,
+      evalReport,
+      priorWorkers,
+      inspectionRoot,
+      settings,
+      targetRunNumber,
+      targetIteration,
+      userFeedback,
+      abortController,
+    } = params;
+
+    const verdict = evalReport.verdict;
+    const workerVerdicts = verdict.workerVerdicts ?? [];
+    const rejectedWorkerIds =
+      workerVerdicts.length > 0
+        ? workerVerdicts.filter((wv) => !wv.approved).map((wv) => wv.workerId)
+        : Object.keys(verdict.feedbackByWorker ?? {});
+    const lockedApprovedIds = workerVerdicts
+      .filter((wv) => wv.approved)
+      .map((wv) => wv.workerId);
+    const nextPlanVersion = (session.currentPlanVersion || prevPlanVersion || 1) + 1;
+
+    session.runState.phase = 'planning';
+    await this.appendSessionLog(
+      session,
+      'Planner',
+      'high',
+      `Evaluation failed (${rejectedWorkerIds.length > 0 ? `failed worker(s): ${rejectedWorkerIds.join(', ')}` : `score ${verdict.score.toFixed(2)}`}) — sending evaluation output to Planner to create Plan v${nextPlanVersion} for Run #${targetRunNumber} · Iteration ${targetIteration}...`
+    );
+
+    const testProfile = await detectProjectTestProfile(inspectionRoot, settings.testCommand);
+    const evalReportMd = serializeSingleEvalReportToMarkdown(evalReport);
+    const workerExecutionLines = priorWorkers.map(
+      (w) =>
+        `- \`${w.workerId}\` (${w.role}) — status: \`${w.status}\`, toolCalls: ${w.toolCalls}, ownedPaths: [${w.ownedPaths.join(', ')}]${w.error ? ` | error: ${w.error}` : w.summary ? ` | report: ${w.summary.slice(0, 240)}` : ''}`
+    );
+
+    const refinePlannerPrompt = [
+      session.runState.prompt,
+      userFeedback?.trim() ? `\n# Additional User Instructions\n${userFeedback.trim()}` : '',
+      '',
+      `# Current Execution Plan (v${prevPlanVersion} — Evaluation Failed)`,
+      JSON.stringify(prevPlan, null, 2),
+      '',
+      workerExecutionLines.length > 0
+        ? `# Previous Worker Execution Summary\n${workerExecutionLines.join('\n')}`
+        : '',
+      '',
+      '# Latest Per-Worker Evaluation Report',
+      evalReportMd,
+      '',
+      `# Instructions for Creating Plan Version v${nextPlanVersion}`,
+      `Analyze the failed evaluation output above and inspect the current session worktree files as needed, then produce Plan Version v${nextPlanVersion} (\`ExecutionPlan\` JSON) for the next worker execution round:`,
+      lockedApprovedIds.length > 0
+        ? `- ALREADY APPROVED worker(s) from the previous round: ${lockedApprovedIds.join(', ')}. Their committed changes are already present in the session worktree.`
+        : '- Approved workers from the previous round: (none).',
+      rejectedWorkerIds.length > 0
+        ? `- FAILED / REJECTED worker(s) from the previous round: ${rejectedWorkerIds.join(', ')}.`
+        : '',
+      `- Decide which worker(s) and how many workers (1 to ${settings.maxWorkers}) are required for Plan v${nextPlanVersion}:`,
+      '  1. If an already-approved worker’s files need NO further edits, you may EITHER preserve that subtask with its exact `id`, `ownedPaths`, and `instructions` (the orchestrator will keep it locked and skip re-running it) OR omit it and include ONLY the worker(s) required for the remaining fixes (already-committed files remain intact in the session worktree).',
+      '  2. For failed workers, revise their `instructions`, `ownedPaths`, or `testCommand` with concrete, file-specific fix instructions addressing every issue and gate failure in the evaluation report.',
+      '  3. If the failure shows a subtask should be split into multiple parallel workers, consolidated into fewer/1 worker, supplemented with a new worker, or requires updating a cross-worker contract on a previously approved worker, allocate the exact `1..maxWorkers` subtasks required with strictly disjoint `ownedPaths`.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const refinedPlannerRes = await runPlannerAgent({
+      lmClient: this.lmClient,
+      workspaceRoot: inspectionRoot,
+      userPrompt: refinePlannerPrompt,
+      maxWorkers: settings.maxWorkers,
+      detectedTestCommand: testProfile.defaultCommand,
+      detectedRunners: testProfile.detectedRunners,
+      modelId: settings.plannerModelId || undefined,
+      signal: abortController.signal,
+      onToolCall: (toolName, input) => {
+        const argPreview =
+          Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
+        void this.appendSessionLog(
+          session,
+          'Planner',
+          'high',
+          `Called tool \`${toolName}\`${argPreview}`
+        );
+      },
+      onLog: (msg) => {
+        void this.appendSessionLog(session, 'Planner', 'high', msg);
+      },
+    });
+
+    this.recordSessionTokens(
+      session,
+      'planner',
+      refinedPlannerRes.totalInputTokens,
+      refinedPlannerRes.totalOutputTokens
+    );
+
+    const refinedPlan = refinedPlannerRes.plan;
+    const prevSubtasksById = new Map(prevPlan.subtasks.map((s) => [s.id, s]));
+    const rejectedSet = new Set(rejectedWorkerIds);
+    const evalFeedbackByWorker = verdict.feedbackByWorker ?? {};
+
+    const evalContextParts: string[] = [
+      `Previous Evaluation Failed (Score ${verdict.score.toFixed(2)}): ${verdict.summary}`,
+    ];
+    if (verdict.issues.length > 0) {
+      evalContextParts.push(
+        `Issues:\n${verdict.issues.slice(0, 8).map((i) => `- ${i}`).join('\n')}`
+      );
+    }
+    if (!evalReport.gateSucceeded && evalReport.failureLog) {
+      evalContextParts.push(`Gate Failure Log:\n${evalReport.failureLog.slice(-1200)}`);
+    }
+    const generalEvalContext = evalContextParts.join('\n\n');
+
+    const nextApprovedVerdicts: Record<string, WorkerEvalVerdict> = {};
+    const workersToRun = new Set<string>();
+    const nextFeedbackByWorker: Record<string, string> = {};
+
+    for (const st of refinedPlan.subtasks) {
+      const prevSt = prevSubtasksById.get(st.id);
+      const sameSpec =
+        Boolean(prevSt) &&
+        prevSt!.instructions.trim() === st.instructions.trim() &&
+        prevSt!.ownedPaths.map((p) => p.trim()).join('|') ===
+          st.ownedPaths.map((p) => p.trim()).join('|') &&
+        (prevSt!.testCommand ?? '').trim() === (st.testCommand ?? '').trim();
+      const priorApproved = params.approvedVerdictsByWorker[st.id];
+      const keepLocked = Boolean(priorApproved) && !rejectedSet.has(st.id) && sameSpec;
+
+      if (keepLocked) {
+        nextApprovedVerdicts[st.id] = priorApproved;
+        continue;
+      }
+
+      workersToRun.add(st.id);
+      const fbParts: string[] = [];
+      if (evalFeedbackByWorker[st.id]) {
+        fbParts.push(evalFeedbackByWorker[st.id]);
+      } else if (priorApproved && prevSt && !sameSpec) {
+        fbParts.push(
+          `The Planner updated your subtask specification in Plan v${nextPlanVersion} after evaluation failure (${verdict.summary}). Apply the revised subtask instructions and commit your changes.`
+        );
+      } else {
+        fbParts.push(generalEvalContext);
+      }
+      if (userFeedback?.trim()) {
+        fbParts.push(`User Reviewer Instructions:\n${userFeedback.trim()}`);
+      }
+      nextFeedbackByWorker[st.id] = fbParts.join('\n\n');
+    }
+
+    // Defensive guard: ensure at least one worker executes to address the failed evaluation
+    if (workersToRun.size === 0) {
+      for (const st of refinedPlan.subtasks) {
+        delete nextApprovedVerdicts[st.id];
+        workersToRun.add(st.id);
+        const fbParts = [evalFeedbackByWorker[st.id] || generalEvalContext];
+        if (userFeedback?.trim()) {
+          fbParts.push(`User Reviewer Instructions:\n${userFeedback.trim()}`);
+        }
+        nextFeedbackByWorker[st.id] = fbParts.join('\n\n');
+      }
+    }
+
+    const failedSummaryLabel =
+      rejectedWorkerIds.length > 0
+        ? `failed: ${rejectedWorkerIds.join(', ')}`
+        : 'evaluation failed';
+    const dispatchedIds = refinedPlan.subtasks
+      .filter((s) => workersToRun.has(s.id))
+      .map((s) => s.id);
+    const reason = `After eval failure (${failedSummaryLabel}) — dispatching ${dispatchedIds.length}/${refinedPlan.subtasks.length} worker(s): ${dispatchedIds.join(', ')}`;
+
+    session = await this.sessionStore.writePlanArtifact(session, refinedPlan, undefined, {
+      source: 'iteration_refinement',
+      runNumber: targetRunNumber,
+      iteration: targetIteration,
+      reason,
+      plannerModelId: refinedPlannerRes.response.modelName || refinedPlannerRes.response.modelId,
+      inputTokens: refinedPlannerRes.totalInputTokens,
+      outputTokens: refinedPlannerRes.totalOutputTokens,
+    });
+
+    const keptIds = Object.keys(nextApprovedVerdicts);
+    await this.appendSessionLog(
+      session,
+      'Planner',
+      'high',
+      `Created Plan v${session.currentPlanVersion} for Run #${targetRunNumber} · Iteration ${targetIteration} (${refinedPlan.subtasks.length} worker(s) in plan; dispatching ${dispatchedIds.length}: [${dispatchedIds.join(', ')}]${keptIds.length > 0 ? `; keeping approved: [${keptIds.join(', ')}]` : ''}).`
+    );
+
+    return {
+      session,
+      plan: refinedPlan,
+      approvedVerdictsByWorker: nextApprovedVerdicts,
+      workersToRun,
+      feedbackByWorker: nextFeedbackByWorker,
+    };
+  }
+
+  /**
+   * Runs additional round(s) directly on top of the session's staged changes
+   * (available in BOTH passing `awaiting_review` and failing `halted` scenarios).
+   * When the latest evaluation failed, routes the evaluation output through the Planner
+   * first to create Plan Version N and dispatch only the required worker(s).
    */
   async refineSessionAfterEval(options: RefineSessionOptions): Promise<FleetRunState> {
-    const session = this.getSession(options.sessionId);
+    let session = this.getSession(options.sessionId);
     if (!session) {
       throw new Error('Session not found.');
     }
     if (this.isSessionRunning(session.sessionId)) {
       throw new Error(`Session "${session.title}" is already running.`);
     }
-    const plan = session.runState.plan;
+    let plan = session.runState.plan;
     if (!plan || plan.subtasks.length === 0) {
       throw new Error('Session has no ExecutionPlan to refine.');
     }
@@ -975,6 +1218,59 @@ export class FleetOrchestrator {
       session.runState.errorMessage = undefined;
       const mode = session.worktree ? 'refine' : 'fresh';
 
+      let initialApprovedVerdicts: Record<string, WorkerEvalVerdict> | undefined;
+      let initialWorkersToRun: Set<string> | undefined;
+      let initialFeedbackByWorker: Record<string, string> | undefined;
+      const priorWorkersSnapshot = structuredClone(session.runState.workers);
+
+      if (session.runState.lastVerdict && !session.runState.lastVerdict.approved) {
+        const seedApproved: Record<string, WorkerEvalVerdict> = {};
+        for (const wv of session.runState.lastVerdict.workerVerdicts ?? []) {
+          if (wv.approved) {
+            seedApproved[wv.workerId] = wv;
+          }
+        }
+        const latestEvalReport: EvalReportRecord =
+          session.evalReports.length > 0
+            ? session.evalReports[session.evalReports.length - 1]
+            : {
+                id: crypto.randomBytes(4).toString('hex'),
+                runNumber: session.runCount || 1,
+                iteration: session.runState.iteration || 1,
+                planVersion: session.currentPlanVersion || 1,
+                timestamp: new Date().toISOString(),
+                gateSucceeded: session.runState.lastGateResult?.succeeded ?? false,
+                gateSummary: session.runState.lastGateResult?.summary ?? '',
+                failureLog: session.runState.lastGateResult?.failureLog ?? '',
+                verdict: session.runState.lastVerdict,
+                changedFiles: session.runState.changedFiles,
+                inputTokens: 0,
+                outputTokens: 0,
+              };
+
+        const inspectionRoot = session.worktree?.stagingWorktreePath || options.workspaceRoot;
+        const nextPlanRes = await this.createNextPlanVersionFromFailedEval({
+          session,
+          prevPlan: plan,
+          prevPlanVersion: session.currentPlanVersion || 1,
+          evalReport: latestEvalReport,
+          priorWorkers: priorWorkersSnapshot,
+          approvedVerdictsByWorker: seedApproved,
+          inspectionRoot,
+          settings: options.settings,
+          targetRunNumber: session.runCount + 1,
+          targetIteration: 1,
+          userFeedback: options.userFeedback,
+          abortController,
+        });
+
+        session = nextPlanRes.session;
+        plan = nextPlanRes.plan;
+        initialApprovedVerdicts = nextPlanRes.approvedVerdictsByWorker;
+        initialWorkersToRun = nextPlanRes.workersToRun;
+        initialFeedbackByWorker = nextPlanRes.feedbackByWorker;
+      }
+
       return await this.runExecutionLoop({
         session,
         plan,
@@ -984,6 +1280,10 @@ export class FleetOrchestrator {
         mode,
         userFeedback: options.userFeedback,
         maxRoundsOverride: options.maxRounds,
+        initialApprovedVerdicts,
+        initialWorkersToRun,
+        initialFeedbackByWorker,
+        priorWorkersSnapshot,
       });
     } catch (err) {
       return await this.handleSessionRunError(session, abortController, err);
@@ -1004,6 +1304,10 @@ export class FleetOrchestrator {
     mode: 'fresh' | 'refine';
     userFeedback?: string;
     maxRoundsOverride?: number;
+    initialApprovedVerdicts?: Record<string, WorkerEvalVerdict>;
+    initialWorkersToRun?: Set<string>;
+    initialFeedbackByWorker?: Record<string, string>;
+    priorWorkersSnapshot?: WorkerRunReport[];
   }): Promise<FleetRunState> {
     let { session } = params;
     let activePlan: ExecutionPlan = structuredClone(params.plan);
@@ -1047,21 +1351,52 @@ export class FleetOrchestrator {
     session.runState.baseBranch = wtCtx.baseBranch;
     session.runState.stagingBranch = wtCtx.stagingBranch;
 
-    session.runState.workers = activePlan.subtasks.map((subtask, idx) => ({
-      workerId: subtask.id,
-      role: subtask.role,
-      branch: wtCtx.workers[idx].branch,
-      worktreePath: wtCtx.workers[idx].worktreePath,
-      ownedPaths: subtask.ownedPaths,
-      status: 'idle',
-      summary: '',
-      toolCalls: 0,
-    }));
+    const approvedVerdictsByWorker: Record<string, WorkerEvalVerdict> = {
+      ...(params.initialApprovedVerdicts ?? {}),
+    };
+    let workersToRun: Set<string> | null = params.initialWorkersToRun
+      ? new Set(params.initialWorkersToRun)
+      : null;
+
+    const seedReportsById = new Map(
+      (params.priorWorkersSnapshot ?? []).map((w) => [w.workerId, w])
+    );
+
+    session.runState.workers = activePlan.subtasks.map((subtask, idx) => {
+      const wt = wtCtx.workers[idx];
+      const seedReport = seedReportsById.get(subtask.id);
+      if (
+        seedReport &&
+        approvedVerdictsByWorker[subtask.id] &&
+        workersToRun &&
+        !workersToRun.has(subtask.id)
+      ) {
+        return {
+          ...seedReport,
+          role: subtask.role,
+          branch: wt.branch,
+          worktreePath: wt.worktreePath,
+          ownedPaths: subtask.ownedPaths,
+        };
+      }
+      return {
+        workerId: subtask.id,
+        role: subtask.role,
+        branch: wt.branch,
+        worktreePath: wt.worktreePath,
+        ownedPaths: subtask.ownedPaths,
+        status: 'idle',
+        summary: '',
+        toolCalls: 0,
+      };
+    });
     await this.sessionStore.saveSession(session);
     this.emit();
 
     let feedbackByWorker: Record<string, string> = {};
-    if (mode === 'refine') {
+    if (params.initialFeedbackByWorker) {
+      feedbackByWorker = { ...params.initialFeedbackByWorker };
+    } else if (mode === 'refine') {
       const priorFeedback = session.runState.lastVerdict?.feedbackByWorker ?? {};
       for (const st of activePlan.subtasks) {
         const parts: string[] = [];
@@ -1078,8 +1413,6 @@ export class FleetOrchestrator {
     }
 
     const testTimeoutMs = settings.testTimeoutSeconds * 1000;
-    const approvedVerdictsByWorker: Record<string, WorkerEvalVerdict> = {};
-    const consecutiveFailuresByWorker: Record<string, number> = {};
 
     for (let iteration = 1; iteration <= maxRounds; iteration++) {
       if (abortController.signal.aborted) {
@@ -1098,11 +1431,10 @@ export class FleetOrchestrator {
       await this.sessionStore.saveSession(session);
       this.emit();
 
-      const hasTargetedFeedback =
-        (iteration > 1 || mode === 'refine') && Object.keys(feedbackByWorker).length > 0;
-      const assignedSubtasks = hasTargetedFeedback
-        ? activePlan.subtasks.filter((st) => Boolean(feedbackByWorker[st.id]))
-        : activePlan.subtasks;
+      const assignedSubtasks =
+        workersToRun && workersToRun.size > 0
+          ? activePlan.subtasks.filter((st) => workersToRun!.has(st.id))
+          : activePlan.subtasks;
       const executedWorkerIds = new Set(assignedSubtasks.map((s) => s.id));
 
       await this.appendSessionLog(
@@ -1116,7 +1448,7 @@ export class FleetOrchestrator {
 
       const workerPromises = activePlan.subtasks.map(async (subtask, idx) => {
         const wt = wtCtx.workers[idx];
-        if (hasTargetedFeedback && !feedbackByWorker[subtask.id]) {
+        if (!executedWorkerIds.has(subtask.id)) {
           return;
         }
 
@@ -1301,15 +1633,12 @@ export class FleetOrchestrator {
         evalSummary: evalResult.verdict.summary,
       });
 
-      // Track per-worker approval memory & consecutive failure counts
+      // Track per-worker approval memory across iterations
       for (const wv of evalResult.verdict.workerVerdicts ?? []) {
         if (wv.approved) {
           approvedVerdictsByWorker[wv.workerId] = wv;
-          consecutiveFailuresByWorker[wv.workerId] = 0;
         } else {
           delete approvedVerdictsByWorker[wv.workerId];
-          consecutiveFailuresByWorker[wv.workerId] =
-            (consecutiveFailuresByWorker[wv.workerId] ?? 0) + 1;
         }
       }
 
@@ -1340,7 +1669,7 @@ export class FleetOrchestrator {
         session,
         'Evaluator',
         'high',
-        `${evalResult.verdict.approved ? 'APPROVED' : 'SELECTIVE RETRY'} [${perWorkerLog || evalResult.verdict.score.toFixed(2)}]: ${evalResult.verdict.summary}`
+        `${evalResult.verdict.approved ? 'APPROVED' : 'FAILED → PLANNER'} [${perWorkerLog || evalResult.verdict.score.toFixed(2)}]: ${evalResult.verdict.summary}`
       );
 
       if (evalResult.verdict.approved) {
@@ -1358,189 +1687,87 @@ export class FleetOrchestrator {
       const rejectedWorkerIds = (evalResult.verdict.workerVerdicts ?? [])
         .filter((wv) => !wv.approved)
         .map((wv) => wv.workerId);
-      const lockedApprovedIds = (evalResult.verdict.workerVerdicts ?? [])
-        .filter((wv) => wv.approved)
-        .map((wv) => wv.workerId);
 
-      // Gate mid-loop High-Tier Plan Refinement behind an explicit `needsReplan` signal,
-      // a merge conflict, or a worker failing 2 consecutive rounds. For routine local bugs,
-      // the Evaluator's per-worker feedback is already sufficient (0 High-Tier Planner tokens).
+      // After evaluation fails, ALWAYS send the evaluation output to the High-Tier Planner
+      // so it creates Plan Version N and dispatches the required worker(s) for Iteration + 1.
       if (iteration < maxRounds) {
         if (abortController.signal.aborted) {
           throw new Error('Cancelled by user.');
         }
 
-        const hasMergeConflict = Object.values(gateResult.workerDiffs ?? {}).some((d) =>
-          Boolean(d.mergeConflict)
-        );
-        const repeatedFailureWorkers = rejectedWorkerIds.filter(
-          (id) => (consecutiveFailuresByWorker[id] ?? 0) >= 2
-        );
-        const shouldReplan =
-          Boolean(evalResult.verdict.needsReplan) ||
-          hasMergeConflict ||
-          repeatedFailureWorkers.length > 0;
-
-        if (!shouldReplan) {
-          await this.appendSessionLog(
-            session,
-            'Planner',
-            'deterministic',
-            `Skipped mid-loop replanning (needsReplan=false): dispatching [${rejectedWorkerIds.join(', ') || 'all'}] directly with Evaluator feedback for Iteration ${iteration + 1}.`
-          );
-          continue;
-        }
-
-        const replanReason = evalResult.verdict.needsReplan
-          ? 'evaluator requested replan'
-          : hasMergeConflict
-            ? 'merge conflict detected'
-            : `repeated failures on [${repeatedFailureWorkers.join(', ')}]`;
-
-        session.runState.phase = 'planning';
-        await this.appendSessionLog(
-          session,
-          'Planner',
-          'high',
-          `Refining plan.md (${replanReason}) for rejected worker(s) [${rejectedWorkerIds.join(', ') || 'all'}] before Iteration ${iteration + 1}...`
+        const prevReportsById = new Map(
+          session.runState.workers.map((w) => [w.workerId, w])
         );
 
         try {
-          const testProfile = await detectProjectTestProfile(
-            workspaceRoot,
-            settings.testCommand
-          );
-          const evalReportMd = serializeSingleEvalReportToMarkdown(reportRecord);
-          const refinePlannerPrompt = [
-            session.runState.prompt,
-            '',
-            `# Current Execution Plan (v${iterationPlanVersion} — Per-Worker Evaluation Incomplete — Needs Selective Refinement)`,
-            JSON.stringify(activePlan, null, 2),
-            '',
-            '# Latest Per-Worker Evaluation Report',
-            evalReportMd,
-            '',
-            '# Selective Refinement Rules',
-            lockedApprovedIds.length > 0
-              ? `- ALREADY APPROVED workers (preserve their id, ownedPaths, and instructions verbatim so they are NOT re-executed): ${lockedApprovedIds.join(', ')}`
-              : '',
-            rejectedWorkerIds.length > 0
-              ? `- REJECTED workers to revise and send back for re-execution: ${rejectedWorkerIds.join(', ')}`
-              : '',
-            '- Revise the rejected worker(s)’ instructions, ownedPaths, or testCommand to resolve every issue identified in the evaluation report. Only reallocate or alter approved workers if a cross-worker architectural conflict strictly requires it.',
-          ]
-            .filter(Boolean)
-            .join('\n');
-
-          const refinedPlannerRes = await runPlannerAgent({
-            lmClient: this.lmClient,
-            workspaceRoot,
-            userPrompt: refinePlannerPrompt,
-            maxWorkers: settings.maxWorkers,
-            detectedTestCommand: testProfile.defaultCommand,
-            detectedRunners: testProfile.detectedRunners,
-            modelId: settings.plannerModelId || undefined,
-            signal: abortController.signal,
-            onToolCall: (toolName, input) => {
-              const argPreview =
-                Object.keys(input).length > 0 ? ` (${JSON.stringify(input).slice(0, 80)})` : '';
-              void this.appendSessionLog(
-                session,
-                'Planner',
-                'high',
-                `Called tool \`${toolName}\`${argPreview}`
-              );
-            },
-            onLog: (msg) => {
-              void this.appendSessionLog(session, 'Planner', 'high', msg);
-            },
+          const nextPlanRes = await this.createNextPlanVersionFromFailedEval({
+            session,
+            prevPlan: activePlan,
+            prevPlanVersion: iterationPlanVersion,
+            evalReport: reportRecord,
+            priorWorkers: session.runState.workers,
+            approvedVerdictsByWorker,
+            inspectionRoot: wtCtx.stagingWorktreePath,
+            settings,
+            targetRunNumber: currentRunNumber,
+            targetIteration: iteration + 1,
+            userFeedback,
+            abortController,
           });
 
-          this.recordSessionTokens(
-            session,
-            'planner',
-            refinedPlannerRes.totalInputTokens,
-            refinedPlannerRes.totalOutputTokens
+          session = nextPlanRes.session;
+          activePlan = nextPlanRes.plan;
+          for (const key of Object.keys(approvedVerdictsByWorker)) {
+            delete approvedVerdictsByWorker[key];
+          }
+          Object.assign(approvedVerdictsByWorker, nextPlanRes.approvedVerdictsByWorker);
+          workersToRun = nextPlanRes.workersToRun;
+          feedbackByWorker = nextPlanRes.feedbackByWorker;
+
+          const nextSubRunId = crypto.randomBytes(4).toString('hex');
+          wtCtx = await this.worktreeManager.replaceWorkerWorktrees(
+            wtCtx,
+            nextSubRunId,
+            activePlan.subtasks.map((s) => s.id)
           );
+          this.activeRunWorktrees.set(session.sessionId, wtCtx);
 
-          const prevSubtasksById = new Map(activePlan.subtasks.map((s) => [s.id, s]));
-          const refinedPlan = refinedPlannerRes.plan;
-          activePlan = refinedPlan;
-          session = await this.sessionStore.writePlanArtifact(
-            session,
-            refinedPlan,
-            undefined,
-            {
-              source: 'iteration_refinement',
-              runNumber: currentRunNumber,
-              iteration: iteration + 1,
-              reason: `Refined for Run #${currentRunNumber} · Iteration ${iteration + 1} (${replanReason})`,
-              plannerModelId:
-                refinedPlannerRes.response.modelName || refinedPlannerRes.response.modelId,
-              inputTokens: refinedPlannerRes.totalInputTokens,
-              outputTokens: refinedPlannerRes.totalOutputTokens,
+          session.runState.workers = activePlan.subtasks.map((subtask, idx) => {
+            const wt = wtCtx.workers[idx];
+            const prevReport = prevReportsById.get(subtask.id);
+            if (
+              prevReport &&
+              approvedVerdictsByWorker[subtask.id] &&
+              !workersToRun!.has(subtask.id)
+            ) {
+              return {
+                ...prevReport,
+                role: subtask.role,
+                branch: wt.branch,
+                worktreePath: wt.worktreePath,
+                ownedPaths: subtask.ownedPaths,
+              };
             }
-          );
-
-          const sameWorkerSet =
-            refinedPlan.subtasks.length === wtCtx.workers.length &&
-            refinedPlan.subtasks.every((st, i) => wtCtx.workers[i]?.workerId === st.id);
-
-          if (sameWorkerSet) {
-            session.runState.workers = session.runState.workers.map((w, idx) => ({
-              ...w,
-              role: refinedPlan.subtasks[idx].role,
-              ownedPaths: refinedPlan.subtasks[idx].ownedPaths,
-            }));
-            // If Planner explicitly altered an approved worker's instructions or ownedPaths, mark it for re-execution too
-            for (const st of refinedPlan.subtasks) {
-              const prev = prevSubtasksById.get(st.id);
-              const changedSpec =
-                !prev ||
-                prev.instructions.trim() !== st.instructions.trim() ||
-                prev.ownedPaths.join('|') !== st.ownedPaths.join('|');
-              if (changedSpec && !feedbackByWorker[st.id] && approvedVerdictsByWorker[st.id]) {
-                delete approvedVerdictsByWorker[st.id];
-                feedbackByWorker[st.id] =
-                  'The Planner updated your subtask specification during plan refinement. Apply the revised instructions and commit.';
-              }
-            }
-          } else {
-            const nextSubRunId = crypto.randomBytes(4).toString('hex');
-            wtCtx = await this.worktreeManager.replaceWorkerWorktrees(
-              wtCtx,
-              nextSubRunId,
-              refinedPlan.subtasks.map((s) => s.id)
-            );
-            this.activeRunWorktrees.set(session.sessionId, wtCtx);
-            session.runState.workers = refinedPlan.subtasks.map((subtask, idx) => ({
+            return {
               workerId: subtask.id,
               role: subtask.role,
-              branch: wtCtx.workers[idx].branch,
-              worktreePath: wtCtx.workers[idx].worktreePath,
+              branch: wt.branch,
+              worktreePath: wt.worktreePath,
               ownedPaths: subtask.ownedPaths,
               status: 'idle',
-              summary: '',
-              toolCalls: 0,
-            }));
-            // Newly allocated workers must all execute their refined subtasks
-            for (const key of Object.keys(approvedVerdictsByWorker)) {
-              delete approvedVerdictsByWorker[key];
-            }
-            feedbackByWorker = {};
-          }
-
-          await this.appendSessionLog(
-            session,
-            'Planner',
-            'high',
-            `Refined plan.md (v${session.currentPlanVersion}) for Iteration ${iteration + 1} (${refinedPlan.subtasks.length} worker(s): ${refinedPlan.subtasks.map((s) => `${s.id} [${s.role}]`).join(', ')}).`
-          );
+              summary: prevReport?.summary ?? '',
+              toolCalls: prevReport?.toolCalls ?? 0,
+            };
+          });
+          await this.sessionStore.saveSession(session);
+          this.emit();
         } catch (refineErr) {
           if (abortController.signal.aborted) {
             throw refineErr;
           }
           const msg = refineErr instanceof Error ? refineErr.message : String(refineErr);
+          workersToRun =
+            rejectedWorkerIds.length > 0 ? new Set(rejectedWorkerIds) : null;
           await this.appendSessionLog(
             session,
             'Planner',

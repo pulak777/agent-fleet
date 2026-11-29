@@ -239,7 +239,7 @@ export async function runEvaluatorAgent(options: EvaluatorRunOptions): Promise<E
     ? workerVerdicts.length === 1
       ? workerVerdicts[0].summary
       : `All ${workerVerdicts.length} workers approved (avg score ${avgScore.toFixed(2)}): ${workerVerdicts.map((v) => `${v.workerId} ${v.score.toFixed(2)}`).join(', ')}.`
-    : `${approvedWorkers.length}/${workerVerdicts.length} worker(s) approved; selectively sending back [${rejectedWorkers.map((v) => v.workerId).join(', ')}] for re-execution.`;
+    : `${approvedWorkers.length}/${workerVerdicts.length} worker(s) approved; failed worker(s) [${rejectedWorkers.map((v) => v.workerId).join(', ')}] — sending evaluation output to Planner for next plan version.`;
 
   const needsReplan =
     !overallApproved && workerVerdicts.some((v) => !v.approved && Boolean(v.needsReplan));

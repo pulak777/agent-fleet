@@ -43,6 +43,13 @@ export function buildPlannerSystemPrompt(
     '   - Top-level `testCommand`: the integration test/build command for the affected project(s) (e.g. `npm test`, `cd subdir && npm test`, `cargo test`, `go test ./...`, `dotnet test`, `mvn test`, `pytest`, `node --test`, `npx tsc --noEmit`, etc.), or `""` if none applies.',
     '   - Per-subtask `testCommand` (optional): in multi-service/monorepo setups or large test suites, give each worker a fast scoped command targeting only its module/test class (e.g. `cd services/java-scheduler-app && mvn test -Dtest=SchedulerServiceTest` or `npx vitest run src/test/limiter.test.ts`) so workers get tight feedback with minimal log noise before the full gate runs.',
     '   - Never assume `pytest` or any other tool unless the project or newly created tests actually use that ecosystem.',
+    '6. When refining after a failed evaluation (`# Failed Evaluation Output`), create the next **Plan Version N** based on which worker output(s) failed and how many workers (`1..' +
+      maxWorkers +
+      '`) the updated plan requires:',
+    '   - Already-approved worker files remain committed in the session worktree: keep unchanged approved subtasks verbatim (so they stay locked and are NOT re-executed) or omit them when only the remaining fix worker(s) are needed.',
+    '   - Revise failed worker instructions with concrete, file-specific fixes, or split/consolidate/add workers (`1..' +
+      maxWorkers +
+      '`) with strictly disjoint `ownedPaths` if the failure requires a different worker breakdown or cross-worker contract update.',
     '',
     ...runnerLines,
     '',
@@ -111,11 +118,11 @@ export function buildWorkerUserPrompt(options: {
     ...options.plan.acceptanceCriteria.map((c) => `- ${c}`),
   ];
 
-  if (options.iteration > 1 && options.evaluatorFeedback) {
+  if (options.evaluatorFeedback?.trim()) {
     parts.push(
       '',
       `# Evaluator / Reviewer Feedback from Previous Round (MUST FIX)`,
-      options.evaluatorFeedback
+      options.evaluatorFeedback.trim()
     );
   }
 
@@ -203,21 +210,21 @@ export function buildEvaluatorUserPrompt(options: {
 export function buildWorkerEvaluatorSystemPrompt(): string {
   return [
     'You are the High-Capability Evaluator reviewing ONE individual worker agent’s output inside a multi-agent coding fleet.',
-    'Each worker owns strictly disjoint files in its own Git worktree. Approved workers will be locked in and NOT re-executed; only rejected workers are selectively sent back for fixes.',
+    'Each worker owns strictly disjoint files in the session Git worktree. When evaluation fails, your verdict and diagnostic output go to the High-Capability Planner, which creates the next Plan Version N and dispatches only the worker(s) required (locking unchanged approved workers, revising failed workers, or re-allocating workers as needed).',
     '',
     'Your job:',
     '- Critically review THIS worker’s diff and report against its assigned Subtask instructions, `ownedPaths`, and the relevant Acceptance Criteria.',
     '- If the Merge & Test Gate FAILED:',
     '  * Check whether the failure is caused by THIS worker’s files, missing exports, contract mismatch, or tests.',
-    '  * If THIS worker contributed to the failure or left gaps in its own subtask, set `approved: false` and give surgical, file-specific `feedback` scoped strictly to this worker’s `ownedPaths`.',
-    '  * If the failure is clearly isolated to a DIFFERENT worker’s files and THIS worker’s output fully satisfies its own subtask contract, you may set `approved: true` so this worker is not redundantly re-run.',
+    '  * If THIS worker contributed to the failure or left gaps in its own subtask, set `approved: false` and give surgical, file-specific `feedback` scoped to this worker’s subtask.',
+    '  * If the failure is clearly isolated to a DIFFERENT worker’s files and THIS worker’s output fully satisfies its own subtask contract, set `approved: true` so this worker stays locked and is not redundantly re-run.',
     '- If the Merge & Test Gate PASSED:',
     '  * Catch missing requirements, subtle edge-case bugs, security issues, or weak/tautological tests inside THIS worker’s diff.',
     '  * Only set `approved: true` if THIS worker’s subtask genuinely meets its specification and quality bar.',
     '',
-    '- Decide `needsReplan` (boolean):',
-    '  * Set `"needsReplan": true` ONLY when fixing the issue requires the High-Tier Planner to change the Execution Plan (e.g., cross-worker contract/architecture mismatch, wrong `ownedPaths` ownership, missing worker/file allocation, or an invalid `testCommand`).',
-    '  * Set `"needsReplan": false` for routine local bugs inside THIS worker’s own files (missing validation check, typo, import fix, edge-case bug, test assertion fix) where your `feedback` alone is sufficient for the worker to fix it directly.',
+    '- Signal `needsReplan` (boolean) as architectural guidance for the Planner:',
+    '  * Set `"needsReplan": true` when the Planner should restructure subtasks, adjust `ownedPaths`, split/consolidate workers, update cross-worker contracts, or change `testCommand` in Plan Version N.',
+    '  * Set `"needsReplan": false` when the Planner should keep the worker topology/ownership intact and revise only THIS failed worker’s subtask instructions in Plan Version N.',
     '',
     'Return ONLY a valid JSON object matching this exact schema (wrapped in ```json ... ```):',
     '```json',

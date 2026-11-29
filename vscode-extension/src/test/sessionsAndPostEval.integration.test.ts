@@ -434,4 +434,143 @@ describe('Multi-session persistence, per-session worktree changes/discard, and p
       'Legacy single-worker plan'
     );
   });
+
+  it('routes failed eval output to Planner when refineSessionAfterEval is triggered on a halted session, creating Plan v2 and dispatching only the failed worker', async () => {
+    let plannerCalls = 0;
+    const workerRuns: Record<string, number> = {};
+
+    const mockLm: LmClient = {
+      async sendRequest(opts: LmRequestOptions): Promise<LmResponse> {
+        if (opts.role === 'planner') {
+          plannerCalls += 1;
+          if (plannerCalls === 2) {
+            expect(opts.userPrompt).toContain('# Latest Per-Worker Evaluation Report');
+            expect(opts.userPrompt).toContain('ALREADY APPROVED worker(s) from the previous round: worker-types');
+            expect(opts.userPrompt).toContain('FAILED / REJECTED worker(s) from the previous round: worker-handler');
+          }
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 110,
+            outputTokens: 90,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              summary: plannerCalls === 1 ? 'Plan v1' : 'Plan v2 after halted eval failure',
+              testCommand: 'node -e "process.exit(0)"',
+              acceptanceCriteria: ['handler validates non-empty name'],
+              subtasks: [
+                {
+                  id: 'worker-types',
+                  role: 'Types',
+                  ownedPaths: ['types.mjs'],
+                  instructions: 'Export DEFAULT_NAME = "guest".',
+                },
+                {
+                  id: 'worker-handler',
+                  role: 'Handler',
+                  ownedPaths: ['handler.mjs'],
+                  instructions:
+                    plannerCalls === 1
+                      ? 'Export greet(name).'
+                      : 'Export greet(name) and fall back to DEFAULT_NAME when name is empty.',
+                },
+              ],
+            }),
+          };
+        }
+
+        if (opts.role === 'worker') {
+          const writeTool = opts.tools!.find((t) => t.name === 'write_file')!;
+          const commitTool = opts.tools!.find((t) => t.name === 'commit_worktree')!;
+          const wid = opts.label!;
+          workerRuns[wid] = (workerRuns[wid] ?? 0) + 1;
+
+          if (wid === 'worker-types') {
+            await writeTool.execute({
+              rel_path: 'types.mjs',
+              content: 'export const DEFAULT_NAME = "guest";\n',
+            });
+          } else {
+            const useFallback = opts.userPrompt.includes('DEFAULT_NAME');
+            await writeTool.execute({
+              rel_path: 'handler.mjs',
+              content: useFallback
+                ? 'import { DEFAULT_NAME } from "./types.mjs";\nexport const greet = (n) => `hi ${n || DEFAULT_NAME}`;\n'
+                : 'export const greet = (n) => `hi ${n}`;\n',
+            });
+          }
+          await commitTool.execute({ message: `feat: ${wid}` });
+          return {
+            modelId: 'low-flash',
+            modelName: 'Low Flash',
+            inputTokens: 150,
+            outputTokens: 100,
+            toolCallsExecuted: 2,
+            text: `Done ${wid}`,
+          };
+        }
+
+        if (opts.userPrompt.includes('# Target Worker Under Review: worker-types')) {
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 80,
+            outputTokens: 40,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              approved: true,
+              score: 0.98,
+              summary: 'types.mjs approved.',
+              issues: [],
+              feedback: '',
+            }),
+          };
+        }
+
+        const fixed = opts.userPrompt.includes('DEFAULT_NAME');
+        return {
+          modelId: 'high-opus',
+          modelName: 'High Opus',
+          inputTokens: 85,
+          outputTokens: 45,
+          toolCallsExecuted: 0,
+          text: JSON.stringify({
+            approved: fixed,
+            score: fixed ? 0.97 : 0.4,
+            summary: fixed ? 'handler.mjs approved.' : 'handler.mjs missing empty-name fallback.',
+            issues: fixed ? [] : ['Missing empty-name fallback'],
+            feedback: fixed ? '' : 'Use DEFAULT_NAME when name is empty.',
+          }),
+        };
+      },
+    };
+
+    const wt = new WorktreeManager(storageDir);
+    const orch = new FleetOrchestrator(mockLm, wt);
+    const oneIterSettings: FleetSettings = { ...DEFAULT_SETTINGS, maxIterations: 1 };
+
+    // Run #1 (maxIterations=1) halts on failed eval
+    const halted = await orch.run({
+      prompt: 'Build types and greeting handler',
+      workspaceRoot: repoDir,
+      settings: oneIterSettings,
+    });
+    expect(halted.phase).toBe('halted');
+    expect(plannerCalls).toBe(1);
+    expect(orch.getActiveSession()!.currentPlanVersion).toBe(1);
+
+    // Triggering refineSessionAfterEval on a failed evaluation sends eval output to Planner -> Plan v2 -> dispatches ONLY worker-handler!
+    const refined = await orch.refineSessionAfterEval({
+      workspaceRoot: repoDir,
+      settings: oneIterSettings,
+    });
+    expect(refined.phase).toBe('awaiting_review');
+    expect(plannerCalls).toBe(2);
+    expect(workerRuns['worker-types']).toBe(1); // Approved in Run #1, NOT re-run in Run #2!
+    expect(workerRuns['worker-handler']).toBe(2); // Failed in Run #1, re-dispatched under Plan v2 in Run #2!
+    expect(orch.getActiveSession()!.currentPlanVersion).toBe(2);
+    expect(orch.getActiveSession()!.planVersions[1].source).toBe('iteration_refinement');
+
+    await orch.discardActiveStaging();
+  });
 });

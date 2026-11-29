@@ -34,10 +34,12 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it('runs High Planner (with pre-injected repo map) -> 2 Low Parallel Workers (unified worktree, edit_file, pre-commit check, scoped testCommand) -> Gate -> High Evaluator (skipping Planner when needsReplan=false)', async () => {
+  it('routes failed eval output to High Planner -> creates Plan v2 -> dispatches ONLY the failed worker while keeping approved worker locked', async () => {
     let plannerCalls = 0;
     const evalCallsByWorker: Record<string, number> = {};
     let sawPreInjectedRepoMap = false;
+    let sawEvalOutputInPlannerV2 = false;
+    let sawStagedFilesInPlannerV2 = false;
     let sawScopedTestCmd = false;
     let sawPreCommitCompileError = false;
     const workerCallsById: Record<string, number> = {};
@@ -70,6 +72,20 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
               }),
             };
           }
+          if (plannerCalls === 3) {
+            // Plan v2 creation after Iteration 1 evaluation failure (even though needsReplan was false!)
+            expect(options.userPrompt).toContain('# Latest Per-Worker Evaluation Report');
+            expect(options.userPrompt).toContain('missing TypeError validation');
+            expect(options.userPrompt).toContain('ALREADY APPROVED worker(s) from the previous round: worker-test');
+            expect(options.userPrompt).toContain('FAILED / REJECTED worker(s) from the previous round: worker-impl');
+            sawEvalOutputInPlannerV2 = true;
+            if (
+              options.userPrompt.includes('math.mjs') &&
+              options.userPrompt.includes('test_math.mjs')
+            ) {
+              sawStagedFilesInPlannerV2 = true;
+            }
+          }
           return {
             modelId: 'high-opus',
             modelName: 'High Opus',
@@ -77,7 +93,10 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
             outputTokens: 100,
             toolCallsExecuted: 0,
             text: JSON.stringify({
-              summary: 'Implement add(a,b) in math.mjs and tests in test_math.mjs',
+              summary:
+                plannerCalls >= 3
+                  ? 'Plan v2: Fix TypeError validation in math.mjs while keeping test_math.mjs locked'
+                  : 'Implement add(a,b) in math.mjs and tests in test_math.mjs',
               testCommand: 'node test_math.mjs',
               acceptanceCriteria: ['add(a, b) returns a + b', 'throws TypeError on non-numbers'],
               subtasks: [
@@ -86,7 +105,10 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
                   role: 'Implementation',
                   ownedPaths: ['math.mjs'],
                   testCommand: 'node --check math.mjs',
-                  instructions: 'Export add(a, b) with numeric type validation.',
+                  instructions:
+                    plannerCalls >= 3
+                      ? 'Update add(a, b) in math.mjs to throw TypeError when a or b is not a number.'
+                      : 'Export add(a, b) with numeric type validation.',
                 },
                 {
                   id: 'worker-test',
@@ -246,33 +268,34 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
       settings,
     });
 
-    // Attempt 1 overlapping retry + initial valid plan; mid-loop Planner SKIPPED because needsReplan=false!
-    expect(plannerCalls).toBe(2);
+    // Attempt 1 overlapping retry + Plan v1 (Iter 1) + Plan v2 after Iter 1 eval failure!
+    expect(plannerCalls).toBe(3);
     expect(sawPreInjectedRepoMap).toBe(true);
+    expect(sawEvalOutputInPlannerV2).toBe(true);
+    expect(sawStagedFilesInPlannerV2).toBe(true);
     expect(sawScopedTestCmd).toBe(true);
     expect(sawPreCommitCompileError).toBe(true);
     // Individual per-worker evaluation + 0-token carry-forward of unchanged approved worker on Round 2:
     expect(evalCallsByWorker['worker-impl']).toBe(2); // Round 1 rejected, Round 2 approved
     expect(evalCallsByWorker['worker-test']).toBe(1); // Approved on Round 1, carried forward with 0 tokens on Round 2!
-    // Selective re-execution:
-    expect(workerCallsById['worker-impl']).toBe(2); // Re-ran on Round 2 due to individual rejection
-    expect(workerCallsById['worker-test']).toBe(1); // Skipped on Round 2 because it was already approved!
+    // Selective re-execution under Plan v2:
+    expect(workerCallsById['worker-impl']).toBe(2); // Re-ran on Round 2 under Plan v2
+    expect(workerCallsById['worker-test']).toBe(1); // Skipped on Round 2 because Plan v2 preserved its approved spec!
 
     expect(state.phase).toBe('awaiting_review');
     expect(state.lastVerdict?.approved).toBe(true);
     expect(state.lastVerdict?.workerVerdicts?.find((v) => v.workerId === 'worker-test')?.carriedForward).toBe(true);
     expect(state.changedFiles.map((f) => f.path).sort()).toEqual(['math.mjs', 'test_math.mjs']);
 
-    // Verify plan v1 was recorded once and tracked across both Iteration 1 and Iteration 2 when needsReplan=false
-    const activeSessionNoReplan = orchestrator.getActiveSession()!;
-    expect(activeSessionNoReplan.currentPlanVersion).toBe(1);
-    expect(activeSessionNoReplan.planVersions).toHaveLength(1);
-    expect(activeSessionNoReplan.planVersions[0].source).toBe('initial');
-    expect(activeSessionNoReplan.planVersions[0].iterationsUsed).toEqual([
-      { runNumber: 1, iteration: 1 },
-      { runNumber: 1, iteration: 2 },
-    ]);
-    expect(activeSessionNoReplan.evalReports.map((r) => r.planVersion)).toEqual([1, 1]);
+    // Verify Plan v1 (Iter 1) and Plan v2 (Iter 2) were both recorded and linked to their iterations
+    const activeSession = orchestrator.getActiveSession()!;
+    expect(activeSession.currentPlanVersion).toBe(2);
+    expect(activeSession.planVersions).toHaveLength(2);
+    expect(activeSession.planVersions[0].source).toBe('initial');
+    expect(activeSession.planVersions[0].iterationsUsed).toEqual([{ runNumber: 1, iteration: 1 }]);
+    expect(activeSession.planVersions[1].source).toBe('iteration_refinement');
+    expect(activeSession.planVersions[1].iterationsUsed).toEqual([{ runNumber: 1, iteration: 2 }]);
+    expect(activeSession.evalReports.map((r) => r.planVersion)).toEqual([1, 2]);
 
     // Verify unified worktree produced clean linear commit history (zero merge commits!)
     const wtInfo = orchestrator.getSessionWorktreeInfo()!;
@@ -624,5 +647,256 @@ describe('FleetOrchestrator integration (real Git worktrees + mocked tiered mode
       .then(() => true)
       .catch(() => false);
     expect(helperStillExists).toBe(true);
+  });
+
+  it('dynamically adjusts worker count across Plan v1 -> v2 -> v3 based on eval failures (2 workers -> 3 workers splitting failed worker -> 1 worker targeting remaining fix)', async () => {
+    let plannerRound = 0;
+    const workerExecCounts: Record<string, number> = {};
+
+    const mockLmClient: LmClient = {
+      async sendRequest(options: LmRequestOptions): Promise<LmResponse> {
+        if (options.role === 'planner') {
+          plannerRound += 1;
+
+          if (plannerRound === 1) {
+            // Plan v1: 2 workers (worker-core + worker-cli)
+            return {
+              modelId: 'high-opus',
+              modelName: 'High Opus',
+              inputTokens: 120,
+              outputTokens: 90,
+              toolCallsExecuted: 0,
+              text: JSON.stringify({
+                summary: 'Plan v1: core logic and CLI wrapper',
+                testCommand: '',
+                acceptanceCriteria: ['core double(x)', 'cli formatDouble(x)', 'cli.test.mjs passes'],
+                subtasks: [
+                  {
+                    id: 'worker-core',
+                    role: 'Core Math',
+                    ownedPaths: ['core.mjs'],
+                    instructions: 'Export double(x) returning x * 2.',
+                  },
+                  {
+                    id: 'worker-cli',
+                    role: 'CLI & Tests',
+                    ownedPaths: ['cli.mjs'],
+                    instructions: 'Export formatDouble(x) using double(x).',
+                  },
+                ],
+              }),
+            };
+          }
+
+          if (plannerRound === 2) {
+            // Eval 1 failed on worker-cli (missing cli.test.mjs & prefix).
+            // Plan v2: 3 workers — keeps worker-core unchanged (locked!) and splits failed work into worker-cli + worker-cli-test!
+            expect(options.userPrompt).toContain('# Latest Per-Worker Evaluation Report');
+            expect(options.userPrompt).toContain('ALREADY APPROVED worker(s) from the previous round: worker-core');
+            expect(options.userPrompt).toContain('FAILED / REJECTED worker(s) from the previous round: worker-cli');
+            return {
+              modelId: 'high-opus',
+              modelName: 'High Opus',
+              inputTokens: 140,
+              outputTokens: 110,
+              toolCallsExecuted: 0,
+              text: JSON.stringify({
+                summary: 'Plan v2: keep worker-core locked, revise worker-cli, and add dedicated worker-cli-test',
+                testCommand: 'node cli.test.mjs',
+                acceptanceCriteria: ['core double(x)', 'cli formatDouble(x)', 'cli.test.mjs passes'],
+                subtasks: [
+                  {
+                    id: 'worker-core',
+                    role: 'Core Math',
+                    ownedPaths: ['core.mjs'],
+                    instructions: 'Export double(x) returning x * 2.',
+                  },
+                  {
+                    id: 'worker-cli',
+                    role: 'CLI Formatter',
+                    ownedPaths: ['cli.mjs'],
+                    instructions: 'Export formatDouble(x) returning `Result: ${double(x)}`.',
+                  },
+                  {
+                    id: 'worker-cli-test',
+                    role: 'CLI Tests',
+                    ownedPaths: ['cli.test.mjs'],
+                    instructions: 'Write assertions for formatDouble(3) === "Result: 6".',
+                  },
+                ],
+              }),
+            };
+          }
+
+          // Eval 2 approved worker-core (carried forward) and worker-cli, but rejected worker-cli-test (missing edge case test).
+          // Plan v3: 1 worker ONLY — omits already-finished worker-core & worker-cli and sends ONLY worker-cli-test!
+          expect(options.userPrompt).toContain('ALREADY APPROVED worker(s) from the previous round: worker-core, worker-cli');
+          expect(options.userPrompt).toContain('FAILED / REJECTED worker(s) from the previous round: worker-cli-test');
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 130,
+            outputTokens: 90,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              summary: 'Plan v3: single worker-cli-test to add zero-input assertion while keeping core.mjs and cli.mjs intact',
+              testCommand: 'node cli.test.mjs',
+              acceptanceCriteria: ['core double(x)', 'cli formatDouble(x)', 'cli.test.mjs tests 3 and 0'],
+              subtasks: [
+                {
+                  id: 'worker-cli-test',
+                  role: 'CLI Tests',
+                  ownedPaths: ['cli.test.mjs'],
+                  instructions: 'Assert both formatDouble(3) === "Result: 6" and formatDouble(0) === "Result: 0".',
+                },
+              ],
+            }),
+          };
+        }
+
+        if (options.role === 'worker') {
+          const writeTool = options.tools!.find((t) => t.name === 'write_file')!;
+          const commitTool = options.tools!.find((t) => t.name === 'commit_worktree')!;
+          const wid = options.label!;
+          workerExecCounts[wid] = (workerExecCounts[wid] ?? 0) + 1;
+
+          if (wid === 'worker-core') {
+            await writeTool.execute({
+              rel_path: 'core.mjs',
+              content: 'export function double(x) { return x * 2; }\n',
+            });
+            await commitTool.execute({ message: 'feat: add core.mjs' });
+          } else if (wid === 'worker-cli') {
+            const content =
+              workerExecCounts[wid] === 1
+                ? "import { double } from './core.mjs';\nexport function formatDouble(x) { return String(double(x)); }\n"
+                : "import { double } from './core.mjs';\nexport function formatDouble(x) { return `Result: ${double(x)}`; }\n";
+            await writeTool.execute({ rel_path: 'cli.mjs', content });
+            await commitTool.execute({ message: `feat: cli iter ${workerExecCounts[wid]}` });
+          } else if (wid === 'worker-cli-test') {
+            const includeZero = options.userPrompt.includes('formatDouble(0)');
+            const lines = [
+              "import assert from 'node:assert/strict';",
+              "import { formatDouble } from './cli.mjs';",
+              'assert.equal(formatDouble(3), "Result: 6");',
+            ];
+            if (includeZero) {
+              lines.push('assert.equal(formatDouble(0), "Result: 0");');
+            }
+            await writeTool.execute({ rel_path: 'cli.test.mjs', content: `${lines.join('\n')}\n` });
+            await commitTool.execute({ message: `test: cli.test.mjs iter ${workerExecCounts[wid]}` });
+          }
+
+          return {
+            modelId: 'low-flash',
+            modelName: 'Low Flash',
+            inputTokens: 180,
+            outputTokens: 120,
+            toolCallsExecuted: 2,
+            text: `Completed ${wid}`,
+          };
+        }
+
+        // Per-worker Evaluator
+        if (options.userPrompt.includes('# Target Worker Under Review: worker-core')) {
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 90,
+            outputTokens: 40,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              approved: true,
+              score: 0.98,
+              summary: 'core.mjs is clean.',
+              issues: [],
+              feedback: '',
+            }),
+          };
+        }
+
+        if (options.userPrompt.includes('# Target Worker Under Review: worker-cli\n') || options.userPrompt.includes('# Target Worker Under Review: worker-cli (')) {
+          const hasResultPrefix = options.userPrompt.includes('Result: ${double(x)}');
+          return {
+            modelId: 'high-opus',
+            modelName: 'High Opus',
+            inputTokens: 95,
+            outputTokens: 50,
+            toolCallsExecuted: 0,
+            text: JSON.stringify({
+              approved: hasResultPrefix,
+              score: hasResultPrefix ? 0.96 : 0.45,
+              summary: hasResultPrefix
+                ? 'cli.mjs formats output properly.'
+                : 'cli.mjs is missing "Result: " prefix and CLI unit test file is missing.',
+              issues: hasResultPrefix ? [] : ['Missing "Result: " prefix', 'No cli.test.mjs suite'],
+              feedback: hasResultPrefix ? '' : 'Prefix output with "Result: " and add unit tests.',
+            }),
+          };
+        }
+
+        // worker-cli-test
+        const hasZeroTest = options.userPrompt.includes('formatDouble(0)');
+        return {
+          modelId: 'high-opus',
+          modelName: 'High Opus',
+          inputTokens: 95,
+          outputTokens: 50,
+          toolCallsExecuted: 0,
+          text: JSON.stringify({
+            approved: hasZeroTest,
+            score: hasZeroTest ? 0.99 : 0.65,
+            summary: hasZeroTest
+              ? 'cli.test.mjs covers both standard and zero inputs.'
+              : 'cli.test.mjs is missing zero-input edge case assertion.',
+            issues: hasZeroTest ? [] : ['Missing formatDouble(0) assertion'],
+            feedback: hasZeroTest ? '' : 'Add assertion for formatDouble(0) === "Result: 0".',
+          }),
+        };
+      },
+    };
+
+    const wtManager = new WorktreeManager(storageDir);
+    const orchestrator = new FleetOrchestrator(mockLmClient, wtManager);
+    const state = await orchestrator.run({
+      prompt: 'Create core.mjs, cli.mjs, and cli.test.mjs',
+      workspaceRoot: repoDir,
+      settings: {
+        plannerModelId: '',
+        evaluatorModelId: '',
+        workerModelId: '',
+        maxWorkers: 4,
+        maxIterations: 3,
+        reviewOnPass: true,
+        testCommand: '',
+        testTimeoutSeconds: 30,
+        autoMerge: false,
+      },
+    });
+
+    expect(state.phase).toBe('awaiting_review');
+    expect(plannerRound).toBe(3);
+    // worker-core ran ONLY in Iter 1 (locked in Iter 2, omitted in Iter 3 while core.mjs stayed committed!)
+    expect(workerExecCounts['worker-core']).toBe(1);
+    // worker-cli ran in Iter 1 (failed) and Iter 2 (passed), omitted in Iter 3 while cli.mjs stayed committed!
+    expect(workerExecCounts['worker-cli']).toBe(2);
+    // worker-cli-test was added in Plan v2 (Iter 2, failed) and ran solo in Plan v3 (Iter 3, passed)!
+    expect(workerExecCounts['worker-cli-test']).toBe(2);
+
+    const session = orchestrator.getActiveSession()!;
+    expect(session.currentPlanVersion).toBe(3);
+    expect(session.planVersions.map((pv) => ({ v: pv.version, workers: pv.plan.subtasks.length }))).toEqual([
+      { v: 1, workers: 2 },
+      { v: 2, workers: 3 },
+      { v: 3, workers: 1 },
+    ]);
+    expect(session.evalReports.map((r) => r.planVersion)).toEqual([1, 2, 3]);
+    expect(state.changedFiles.map((f) => f.path).sort()).toEqual([
+      'cli.mjs',
+      'cli.test.mjs',
+      'core.mjs',
+    ]);
+
+    await orchestrator.discardActiveStaging();
   });
 });
