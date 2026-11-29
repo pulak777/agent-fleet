@@ -81,6 +81,24 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.lm.onDidChangeChatModels(() => {
       void webviewProvider.postState();
     }),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      webviewProvider.notifyEditorChanged(editor);
+    }),
+    vscode.window.onDidChangeTextEditorSelection(() => {
+      webviewProvider.notifySelectionChanged();
+    }),
+    vscode.workspace.onDidCreateFiles(() => {
+      webviewProvider.notifyWorkspaceFilesChanged();
+    }),
+    vscode.workspace.onDidDeleteFiles(() => {
+      webviewProvider.notifyWorkspaceFilesChanged();
+    }),
+    vscode.workspace.onDidRenameFiles(() => {
+      webviewProvider.notifyWorkspaceFilesChanged();
+    }),
+    vscode.languages.onDidChangeDiagnostics(() => {
+      webviewProvider.notifyDiagnosticsChanged();
+    }),
 
     // Automatically validate and sync manual edits when a user saves a session's plan.md in VS Code
     vscode.workspace.onDidSaveTextDocument(async (doc) => {

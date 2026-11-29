@@ -5,6 +5,44 @@
 export type ModelRole = 'planner' | 'evaluator' | 'worker';
 export type ModelTier = 'high' | 'low';
 
+export type MentionKind =
+  | 'file'
+  | 'folder'
+  | 'selection'
+  | 'active_file'
+  | 'open_editors'
+  | 'git_changes'
+  | 'problems';
+
+export interface MentionItem {
+  /** Stable identifier, e.g. `file:src/types.ts`, `folder:src/ui`, `selection`, `problems`. */
+  id: string;
+  kind: MentionKind;
+  /** Short display name shown on pills and autocomplete rows, e.g. `types.ts` or `ui/`. */
+  label: string;
+  /** Secondary hint/path, e.g. `src/types.ts`, `main.ts:40-58`, `2 errors, 1 warning`. */
+  description?: string;
+  /** Token inserted after `@` in the textbox, e.g. `src/types.ts`, `src/ui/`, `problems`. */
+  token: string;
+  /** Normalized workspace-relative POSIX path for `file` and `folder` items. */
+  relPath?: string;
+  /** Optional 1-based start line for file/selection slices. */
+  startLine?: number;
+  /** Optional 1-based inclusive end line for file/selection slices. */
+  endLine?: number;
+  /** True when currently open or recently visited in VS Code tabs. */
+  isRecent?: boolean;
+}
+
+export interface ActiveEditorSnapshot {
+  relPath: string;
+  fileName: string;
+  languageId?: string;
+  hasSelection: boolean;
+  selectionStartLine?: number;
+  selectionEndLine?: number;
+}
+
 export interface ModelDescriptor {
   id: string;
   name: string;
@@ -242,6 +280,7 @@ export interface FleetRunState {
   runId: string | null;
   phase: FleetPhase;
   prompt: string;
+  attachedMentions?: MentionItem[];
   iteration: number;
   maxIterations: number;
   plan: ExecutionPlan | null;

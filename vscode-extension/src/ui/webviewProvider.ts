@@ -1,19 +1,29 @@
 import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FleetOrchestrator } from '../agents/fleetOrchestrator';
+import {
+  buildMentionCatalog,
+  invalidateWorkspaceMentionCache,
+  resolvePromptContextSnippets,
+  type DiagnosticSummaryItem,
+  type WorkspaceRuntimeContext,
+} from '../context/workspaceContext';
 import type { VsCodeModelCatalog } from '../models/lmClient';
 import {
   readFleetSettings,
   updateReviewOnPassSetting,
   updateRoleModelSetting,
 } from '../settings';
-import type { ModelRole } from '../types';
+import type { ActiveEditorSnapshot, MentionItem, ModelRole } from '../types';
 import type { DiffReviewController } from './diffReview';
 import type { FleetOutputLogger } from './outputLogger';
 
 export class FleetWebviewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'agentFleet.dashboard';
   private view?: vscode.WebviewView;
+  private readonly recentRelPaths: string[] = [];
+  private contextPushTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -25,6 +35,200 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     this.orchestrator.onDidChangeState(() => {
       void this.postState();
     });
+    this.recordRecentEditor(vscode.window.activeTextEditor);
+  }
+
+  private toWorkspaceRelPath(wsRoot: string, uri: vscode.Uri): string | null {
+    if (!wsRoot || uri.scheme !== 'file') {
+      return null;
+    }
+    const rel = path.relative(wsRoot, uri.fsPath).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return null;
+    }
+    return rel;
+  }
+
+  private recordRecentEditor(editor?: vscode.TextEditor): void {
+    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    if (!editor || !wsRoot) {
+      return;
+    }
+    const rel = this.toWorkspaceRelPath(wsRoot, editor.document.uri);
+    if (!rel) {
+      return;
+    }
+    const existingIdx = this.recentRelPaths.indexOf(rel);
+    if (existingIdx !== -1) {
+      this.recentRelPaths.splice(existingIdx, 1);
+    }
+    this.recentRelPaths.unshift(rel);
+    if (this.recentRelPaths.length > 25) {
+      this.recentRelPaths.length = 25;
+    }
+  }
+
+  notifyEditorChanged(editor?: vscode.TextEditor): void {
+    this.recordRecentEditor(editor);
+    this.scheduleWorkspaceContextPush(80);
+  }
+
+  notifySelectionChanged(): void {
+    this.scheduleWorkspaceContextPush(160);
+  }
+
+  notifyWorkspaceFilesChanged(): void {
+    invalidateWorkspaceMentionCache();
+    this.scheduleWorkspaceContextPush(150);
+  }
+
+  notifyDiagnosticsChanged(): void {
+    this.scheduleWorkspaceContextPush(350);
+  }
+
+  private scheduleWorkspaceContextPush(delayMs = 120): void {
+    if (!this.view || !this.view.visible) {
+      return;
+    }
+    if (this.contextPushTimer) {
+      clearTimeout(this.contextPushTimer);
+    }
+    this.contextPushTimer = setTimeout(() => {
+      this.contextPushTimer = undefined;
+      void this.postWorkspaceContext();
+    }, delayMs);
+  }
+
+  private collectRuntimeContext(wsRoot: string): WorkspaceRuntimeContext {
+    if (!wsRoot) {
+      return {};
+    }
+
+    let activeEditor: (ActiveEditorSnapshot & { selectedText?: string }) | null = null;
+    const editor = vscode.window.activeTextEditor;
+    if (editor) {
+      const rel = this.toWorkspaceRelPath(wsRoot, editor.document.uri);
+      if (rel) {
+        const hasSelection = !editor.selection.isEmpty;
+        const selectionStartLine = hasSelection ? editor.selection.start.line + 1 : undefined;
+        const selectionEndLine = hasSelection
+          ? Math.max(
+              selectionStartLine!,
+              editor.selection.end.character === 0 &&
+                editor.selection.end.line > editor.selection.start.line
+                ? editor.selection.end.line
+                : editor.selection.end.line + 1
+            )
+          : undefined;
+
+        activeEditor = {
+          relPath: rel,
+          fileName: path.basename(rel),
+          languageId: editor.document.languageId,
+          hasSelection,
+          selectionStartLine,
+          selectionEndLine,
+          selectedText: hasSelection ? editor.document.getText(editor.selection) : undefined,
+        };
+      }
+    }
+
+    const openEditorRelPaths: string[] = [];
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        if (tab.input instanceof vscode.TabInputText) {
+          const rel = this.toWorkspaceRelPath(wsRoot, tab.input.uri);
+          if (rel && !openEditorRelPaths.includes(rel)) {
+            openEditorRelPaths.push(rel);
+          }
+        }
+      }
+    }
+
+    const diagnostics: DiagnosticSummaryItem[] = [];
+    for (const [uri, uriDiags] of vscode.languages.getDiagnostics()) {
+      const rel = this.toWorkspaceRelPath(wsRoot, uri);
+      if (!rel) {
+        continue;
+      }
+      for (const d of uriDiags) {
+        if (
+          d.severity !== vscode.DiagnosticSeverity.Error &&
+          d.severity !== vscode.DiagnosticSeverity.Warning
+        ) {
+          continue;
+        }
+        diagnostics.push({
+          relPath: rel,
+          line: d.range.start.line + 1,
+          column: d.range.start.character + 1,
+          severity: d.severity === vscode.DiagnosticSeverity.Error ? 'error' : 'warning',
+          message: d.message.replace(/\s+/g, ' ').trim(),
+          source: d.source,
+        });
+        if (diagnostics.length >= 80) {
+          break;
+        }
+      }
+      if (diagnostics.length >= 80) {
+        break;
+      }
+    }
+
+    return {
+      activeEditor,
+      openEditorRelPaths,
+      recentRelPaths: [...this.recentRelPaths],
+      diagnostics,
+    };
+  }
+
+  private async openMentionTarget(wsRoot: string, mention?: MentionItem): Promise<void> {
+    if (!mention) {
+      return;
+    }
+    if (mention.kind === 'problems') {
+      await vscode.commands.executeCommand('workbench.actions.view.problems');
+      return;
+    }
+    if (mention.kind === 'git_changes') {
+      await vscode.commands.executeCommand('workbench.view.scm');
+      return;
+    }
+    if (!wsRoot || !mention.relPath) {
+      return;
+    }
+    const cleanRel = mention.relPath.replace(/\/+$/, '');
+    const fullPath = path.resolve(wsRoot, cleanRel);
+    if (path.relative(wsRoot, fullPath).startsWith('..')) {
+      return;
+    }
+    const targetUri = vscode.Uri.file(fullPath);
+
+    if (mention.kind === 'folder') {
+      await vscode.commands.executeCommand('revealInExplorer', targetUri);
+      return;
+    }
+
+    try {
+      const doc = await vscode.workspace.openTextDocument(targetUri);
+      const selection =
+        mention.startLine && mention.startLine >= 1
+          ? new vscode.Range(
+              Math.max(0, mention.startLine - 1),
+              0,
+              Math.max(0, (mention.endLine ?? mention.startLine) - 1),
+              0
+            )
+          : undefined;
+      await vscode.window.showTextDocument(doc, {
+        preview: true,
+        selection,
+      });
+    } catch {
+      // Fallback: if path turned out to be a directory, reveal in Explorer
+      await vscode.commands.executeCommand('revealInExplorer', targetUri);
+    }
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -34,6 +238,12 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'dist')],
     };
     webviewView.webview.html = this.getHtml(webviewView.webview);
+
+    webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) {
+        void this.postWorkspaceContext();
+      }
+    });
 
     webviewView.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
       const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
@@ -116,9 +326,32 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
           break;
         }
 
+        case 'saveDraft': {
+          const draftPrompt = String(msg.prompt ?? '');
+          const attachedMentions = Array.isArray(msg.attachedMentions)
+            ? (msg.attachedMentions as MentionItem[])
+            : undefined;
+          await this.orchestrator.saveSessionDraft(sessionId, draftPrompt, attachedMentions);
+          break;
+        }
+
+        case 'refreshMentions': {
+          invalidateWorkspaceMentionCache();
+          await this.postWorkspaceContext();
+          break;
+        }
+
+        case 'openMentionTarget': {
+          await this.openMentionTarget(wsRoot, msg.mention as MentionItem | undefined);
+          break;
+        }
+
         case 'runTask': {
           const prompt = String(msg.prompt ?? '').trim();
           const planOnly = Boolean(msg.planOnly);
+          const attachedMentions = Array.isArray(msg.attachedMentions)
+            ? (msg.attachedMentions as MentionItem[])
+            : undefined;
           if (!workspaceFolder) {
             vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
             return;
@@ -127,6 +360,19 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
             return;
           }
           const settings = readFleetSettings();
+          const runtime = this.collectRuntimeContext(workspaceFolder.uri.fsPath);
+          const resolvedCtx = await resolvePromptContextSnippets({
+            workspaceRoot: workspaceFolder.uri.fsPath,
+            prompt,
+            attachedMentions,
+            runtime,
+          });
+          if (resolvedCtx.resolvedMentions.length > 0) {
+            this.logger?.info(
+              'UI',
+              `Resolved ${resolvedCtx.resolvedMentions.length} context mention(s): ${resolvedCtx.resolvedMentions.map((m) => `@${m.token}`).join(', ')}`
+            );
+          }
           this.logger?.info(
             'UI',
             `Starting ${planOnly ? 'plan-only' : 'full'} run in ${workspaceFolder.uri.fsPath}`
@@ -137,6 +383,8 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
               workspaceRoot: workspaceFolder.uri.fsPath,
               settings,
               sessionId,
+              attachedMentions,
+              contextSnippets: resolvedCtx.snippets.length > 0 ? resolvedCtx.snippets : undefined,
               planOnly,
             })
             .then(async (res) => {
@@ -157,8 +405,25 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
             typeof msg.promptOverride === 'string' && msg.promptOverride.trim()
               ? msg.promptOverride.trim()
               : undefined;
+          const attachedMentions = Array.isArray(msg.attachedMentions)
+            ? (msg.attachedMentions as MentionItem[])
+            : undefined;
           const autoExecute = Boolean(msg.autoExecute);
           const settings = readFleetSettings();
+          const targetSession = this.orchestrator.getSession(sessionId);
+          const effectivePrompt = [
+            promptOverride ?? targetSession?.runState.prompt ?? '',
+            guidance,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          const runtime = this.collectRuntimeContext(workspaceFolder.uri.fsPath);
+          const resolvedCtx = await resolvePromptContextSnippets({
+            workspaceRoot: workspaceFolder.uri.fsPath,
+            prompt: effectivePrompt,
+            attachedMentions: attachedMentions ?? targetSession?.runState.attachedMentions,
+            runtime,
+          });
           void this.orchestrator
             .replanSession({
               sessionId,
@@ -166,6 +431,8 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
               settings,
               promptOverride,
               additionalGuidance: guidance || undefined,
+              attachedMentions,
+              contextSnippets: resolvedCtx.snippets.length > 0 ? resolvedCtx.snippets : undefined,
               autoExecute,
             })
             .then(async (res) => {
@@ -241,14 +508,26 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
             vscode.window.showWarningMessage('Agent Fleet: Open a Git workspace folder first.');
             return;
           }
-          const userFeedback = String(msg.userFeedback ?? '').trim();
+          const rawFeedback = String(msg.userFeedback ?? '').trim();
+          let enrichedFeedback = rawFeedback;
+          if (rawFeedback) {
+            const runtime = this.collectRuntimeContext(workspaceFolder.uri.fsPath);
+            const resolvedCtx = await resolvePromptContextSnippets({
+              workspaceRoot: workspaceFolder.uri.fsPath,
+              prompt: rawFeedback,
+              runtime,
+            });
+            if (resolvedCtx.snippets.length > 0) {
+              enrichedFeedback = `${rawFeedback}\n\n# Referenced Context\n${resolvedCtx.snippets.join('\n\n')}`;
+            }
+          }
           const settings = readFleetSettings();
           void this.orchestrator
             .refineSessionAfterEval({
               sessionId,
               workspaceRoot: workspaceFolder.uri.fsPath,
               settings,
-              userFeedback: userFeedback || undefined,
+              userFeedback: enrichedFeedback || undefined,
             })
             .then(async (res) => {
               if (res.phase === 'awaiting_review' && settings.autoMerge) {
@@ -359,15 +638,56 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  async postWorkspaceContext(): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    const runtime = this.collectRuntimeContext(wsRoot);
+    const mentionCatalog = await buildMentionCatalog(wsRoot, runtime).catch(() => []);
+    const activeEditor: ActiveEditorSnapshot | null = runtime.activeEditor
+      ? {
+          relPath: runtime.activeEditor.relPath,
+          fileName: runtime.activeEditor.fileName,
+          languageId: runtime.activeEditor.languageId,
+          hasSelection: runtime.activeEditor.hasSelection,
+          selectionStartLine: runtime.activeEditor.selectionStartLine,
+          selectionEndLine: runtime.activeEditor.selectionEndLine,
+        }
+      : null;
+
+    await this.view.webview.postMessage({
+      type: 'workspaceContextUpdate',
+      workspaceRoot: wsRoot,
+      mentionCatalog,
+      activeEditor,
+    });
+  }
+
   async postState(): Promise<void> {
     if (!this.view) {
       return;
     }
-    const models = await this.catalog.listModels().catch(() => []);
+    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    const runtime = this.collectRuntimeContext(wsRoot);
+    const [models, mentionCatalog] = await Promise.all([
+      this.catalog.listModels().catch(() => []),
+      buildMentionCatalog(wsRoot, runtime).catch(() => []),
+    ]);
     const settings = readFleetSettings();
     const sessions = this.orchestrator.listSessionSummaries();
     const activeSession = this.orchestrator.getActiveSession();
     const runState = this.orchestrator.getState();
+    const activeEditor: ActiveEditorSnapshot | null = runtime.activeEditor
+      ? {
+          relPath: runtime.activeEditor.relPath,
+          fileName: runtime.activeEditor.fileName,
+          languageId: runtime.activeEditor.languageId,
+          hasSelection: runtime.activeEditor.hasSelection,
+          selectionStartLine: runtime.activeEditor.selectionStartLine,
+          selectionEndLine: runtime.activeEditor.selectionEndLine,
+        }
+      : null;
 
     await this.view.webview.postMessage({
       type: 'stateUpdate',
@@ -376,6 +696,9 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
       sessions,
       activeSession,
       runState,
+      workspaceRoot: wsRoot,
+      mentionCatalog,
+      activeEditor,
     });
   }
 
@@ -835,6 +1158,341 @@ export class FleetWebviewProvider implements vscode.WebviewViewProvider {
     details > summary { cursor: pointer; font-size: 11px; color: var(--muted); user-select: none; }
     ul.compact { margin: 4px 0 0 16px; padding: 0; font-size: 11px; }
     ul.compact li { margin-bottom: 2px; }
+
+    /* Copilot / Antigravity Session Task Composer */
+    .composer-wrap {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .task-composer {
+      background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-input-border, var(--border));
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+    .task-composer:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .task-composer.drag-over {
+      border-color: var(--accent);
+      border-style: dashed;
+      background: rgba(55, 148, 255, 0.08);
+    }
+    .composer-context-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 8px 3px 8px;
+    }
+    .add-context-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      line-height: 1.35;
+    }
+    .add-context-btn:hover {
+      color: var(--vscode-foreground);
+      border-color: var(--accent);
+      background: rgba(55, 148, 255, 0.1);
+    }
+    .mention-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      max-width: 100%;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      line-height: 1.3;
+      background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.15));
+      border: 1px solid var(--border);
+      color: var(--vscode-foreground);
+    }
+    .mention-chip.folder {
+      border-color: rgba(55, 148, 255, 0.35);
+    }
+    .mention-chip.special {
+      border-color: rgba(124, 58, 237, 0.4);
+      background: rgba(124, 58, 237, 0.1);
+    }
+    .mention-chip.suggested {
+      border-style: dashed;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .mention-chip.suggested:hover {
+      color: var(--vscode-foreground);
+      border-color: var(--accent);
+      background: rgba(55, 148, 255, 0.08);
+    }
+    .mention-chip-body {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .mention-chip-body:hover .mention-chip-label {
+      text-decoration: underline;
+      color: var(--accent);
+    }
+    .mention-chip-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 175px;
+      font-family: var(--vscode-editor-font-family);
+      font-size: 10.5px;
+    }
+    .mention-chip-remove {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 0 2px;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      border-radius: 3px;
+    }
+    .mention-chip-remove:hover {
+      color: var(--vscode-foreground);
+      background: rgba(128, 128, 128, 0.25);
+    }
+    .mention-svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+      display: inline-block;
+      vertical-align: middle;
+    }
+    .mention-svg.folder-icon { color: #60a5fa; }
+    .mention-svg.ts-icon { color: #38bdf8; }
+    .mention-svg.py-icon { color: #facc15; }
+    .mention-svg.md-icon { color: #a78bfa; }
+    .mention-svg.json-icon { color: #fb923c; }
+    .mention-svg.warn-icon { color: var(--warn); }
+    .mention-svg.diff-icon { color: var(--ok); }
+    .mention-svg.sel-icon { color: #c084fc; }
+
+    textarea.composer-textarea {
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--vscode-input-foreground);
+      width: 100%;
+      min-height: 60px;
+      max-height: 220px;
+      resize: none;
+      padding: 5px 9px 6px 9px;
+      font-family: var(--vscode-font-family);
+      font-size: 12.5px;
+      line-height: 1.45;
+      overflow-y: auto;
+    }
+    textarea.composer-textarea:focus {
+      border: none;
+      outline: none;
+    }
+    textarea.composer-textarea::placeholder {
+      color: var(--vscode-input-placeholderForeground, var(--muted));
+    }
+    .composer-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px 6px 7px;
+      border-top: 1px solid rgba(128, 128, 128, 0.14);
+      flex-wrap: wrap;
+    }
+    .composer-tools-left,
+    .composer-tools-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .composer-icon-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .composer-icon-btn:hover {
+      color: var(--vscode-foreground);
+      background: var(--surface);
+      border-color: var(--border);
+    }
+    .shortcut-hint {
+      font-size: 10px;
+      color: var(--muted);
+      padding: 0 2px;
+      user-select: none;
+    }
+    .run-send-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+
+    /* Floating @ / # Mention Autocomplete Popover */
+    .mention-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 100%;
+      margin-top: 4px;
+      z-index: 120;
+      background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background, #1f2428));
+      color: var(--vscode-editorSuggestWidget-foreground, var(--vscode-foreground));
+      border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-widget-border, var(--border)));
+      border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .mention-menu[hidden] {
+      display: none !important;
+    }
+    .mention-menu-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      font-size: 10.5px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      background: rgba(128, 128, 128, 0.05);
+    }
+    .mention-menu-list {
+      max-height: 228px;
+      overflow-y: auto;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .mention-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 11.5px;
+      user-select: none;
+    }
+    .mention-option:hover {
+      background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.14));
+    }
+    .mention-option.active {
+      background: var(--vscode-list-activeSelectionBackground, var(--accent));
+      color: var(--vscode-list-activeSelectionForeground, #ffffff);
+    }
+    .mention-opt-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .mention-opt-label {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mention-opt-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      max-width: 52%;
+    }
+    .mention-opt-desc {
+      font-size: 10.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-family: var(--vscode-editor-font-family);
+    }
+    .mention-opt-tag {
+      font-size: 9.5px;
+      padding: 0 5px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mention-option.active .mention-opt-desc,
+    .mention-option.active .mention-opt-tag {
+      color: inherit;
+      opacity: 0.86;
+      border-color: rgba(255, 255, 255, 0.35);
+    }
+    .mention-option mark {
+      background: transparent;
+      color: var(--vscode-editorSuggestWidget-highlightForeground, var(--accent));
+      font-weight: 700;
+    }
+    .mention-option.active mark {
+      color: inherit;
+      text-decoration: underline;
+    }
+    .mention-empty {
+      padding: 12px 10px;
+      text-align: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .mention-menu-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 8px;
+      font-size: 10px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      background: rgba(128, 128, 128, 0.04);
+    }
+    .inline-drawer-composer {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
   </style>
 </head>
 <body>

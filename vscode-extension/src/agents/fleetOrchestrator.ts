@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { resolvePromptContextSnippets } from '../context/workspaceContext';
 import { detectBaseBranch, detectProjectTestProfile } from '../git/gitRunner';
 import { executeMergeGate } from '../git/mergeGate';
 import {
@@ -26,6 +27,7 @@ import {
   type FleetSessionSummary,
   type FleetSettings,
   type LmClient,
+  type MentionItem,
   type ModelRole,
   type ModelTier,
   type PersistedWorktreeInfo,
@@ -44,6 +46,7 @@ export interface FleetRunOptions {
   workspaceRoot: string;
   settings: FleetSettings;
   sessionId?: string;
+  attachedMentions?: MentionItem[];
   contextSnippets?: string[];
   planOnly?: boolean;
   signal?: AbortSignal;
@@ -55,6 +58,7 @@ export interface ReplanSessionOptions {
   settings: FleetSettings;
   promptOverride?: string;
   additionalGuidance?: string;
+  attachedMentions?: MentionItem[];
   contextSnippets?: string[];
   autoExecute?: boolean;
   signal?: AbortSignal;
@@ -212,6 +216,25 @@ export class FleetOrchestrator {
     const switched = await this.sessionStore.setActiveSession(sessionId);
     this.emit();
     return switched;
+  }
+
+  /**
+   * Quietly persists draft prompt text and pinned context mentions for a session without re-emitting UI state.
+   */
+  async saveSessionDraft(
+    sessionId: string | undefined,
+    prompt: string,
+    attachedMentions?: MentionItem[]
+  ): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (!session || this.isSessionRunning(session.sessionId)) {
+      return;
+    }
+    session.runState.prompt = prompt;
+    session.runState.attachedMentions = attachedMentions
+      ? structuredClone(attachedMentions)
+      : undefined;
+    await this.sessionStore.saveSession(session);
   }
 
   async renameSession(sessionId: string, newTitle: string): Promise<void> {
@@ -575,6 +598,9 @@ export class FleetOrchestrator {
     session.runState.telemetry = preservedTelemetry;
     session.runState.runId = runId;
     session.runState.prompt = options.prompt;
+    session.runState.attachedMentions = options.attachedMentions
+      ? structuredClone(options.attachedMentions)
+      : undefined;
     session.runState.phase = 'planning';
     session.changesStatus = 'none';
     await this.sessionStore.saveSession(session);
@@ -590,6 +616,24 @@ export class FleetOrchestrator {
         options.settings.testCommand
       );
 
+      let contextSnippets = options.contextSnippets;
+      if (!contextSnippets) {
+        const resolved = await resolvePromptContextSnippets({
+          workspaceRoot: options.workspaceRoot,
+          prompt: options.prompt,
+          attachedMentions: options.attachedMentions,
+        });
+        if (resolved.snippets.length > 0) {
+          contextSnippets = resolved.snippets;
+          await this.appendSessionLog(
+            session,
+            'Planner',
+            'deterministic',
+            `Resolved ${resolved.resolvedMentions.length} mentioned context item(s): ${resolved.resolvedMentions.map((m) => `@${m.token}`).join(', ')}`
+          );
+        }
+      }
+
       await this.appendSessionLog(
         session,
         'Planner',
@@ -601,7 +645,7 @@ export class FleetOrchestrator {
         lmClient: this.lmClient,
         workspaceRoot: options.workspaceRoot,
         userPrompt: options.prompt,
-        contextSnippets: options.contextSnippets,
+        contextSnippets,
         maxWorkers: options.settings.maxWorkers,
         detectedTestCommand: testProfile.defaultCommand,
         detectedRunners: testProfile.detectedRunners,
@@ -695,6 +739,9 @@ export class FleetOrchestrator {
       throw new Error('Session has no task prompt to plan.');
     }
     session.runState.prompt = basePrompt;
+    if (options.attachedMentions !== undefined) {
+      session.runState.attachedMentions = structuredClone(options.attachedMentions);
+    }
 
     const abortController = new AbortController();
     this.activeAbortControllers.set(session.sessionId, abortController);
@@ -711,6 +758,19 @@ export class FleetOrchestrator {
         options.workspaceRoot,
         options.settings.testCommand
       );
+
+      let contextSnippets = options.contextSnippets;
+      if (!contextSnippets) {
+        const combinedText = [basePrompt, options.additionalGuidance ?? ''].filter(Boolean).join('\n');
+        const resolved = await resolvePromptContextSnippets({
+          workspaceRoot: options.workspaceRoot,
+          prompt: combinedText,
+          attachedMentions: options.attachedMentions ?? session.runState.attachedMentions,
+        });
+        if (resolved.snippets.length > 0) {
+          contextSnippets = resolved.snippets;
+        }
+      }
 
       const replanContextParts: string[] = [basePrompt];
       if (session.runState.plan) {
@@ -748,7 +808,7 @@ export class FleetOrchestrator {
         lmClient: this.lmClient,
         workspaceRoot: options.workspaceRoot,
         userPrompt: replanContextParts.filter(Boolean).join('\n'),
-        contextSnippets: options.contextSnippets,
+        contextSnippets,
         maxWorkers: options.settings.maxWorkers,
         detectedTestCommand: testProfile.defaultCommand,
         detectedRunners: testProfile.detectedRunners,
